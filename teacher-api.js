@@ -2319,7 +2319,7 @@ async function cbtgbUpload() {
 let _cbtqBanks = null;
 
 // Fills one set of Session / Term / Exam pickers (ids prefix-session, -term, -exam).
-// withAll adds "All" choices, for the list filter.
+// withAll adds "All Sessions" / "All Terms", for the list filter.
 function cbtqFillBankPickers(prefix, value = {}, withAll = false) {
   const banks = _cbtqBanks || { terms: [], examTypes: ['Mid-Term Exam', 'Final Exam'] };
   const sessions = [...new Set(banks.terms.map(t => t.sessionLabel))];
@@ -2330,9 +2330,9 @@ function cbtqFillBankPickers(prefix, value = {}, withAll = false) {
   sessSel.value = value.sessionLabel ?? (withAll ? '' : sessions[0] || '');
   cbtqFillTermPicker(prefix, value.termLabel, withAll);
   const examSel = document.getElementById(`${prefix}-exam`);
-  examSel.innerHTML = (withAll ? '<option value="">Mid-Term and Final</option>' : '') +
-    banks.examTypes.map(t => `<option value="${escapeHtml(t)}">${escapeHtml(t)}</option>`).join('');
-  examSel.value = value.examType ?? (withAll ? '' : banks.examTypes[0]);
+  // always one exam: Mid-Term Exam or Final Exam (never both together)
+  examSel.innerHTML = banks.examTypes.map(t => `<option value="${escapeHtml(t)}">${escapeHtml(t)}</option>`).join('');
+  examSel.value = value.examType && banks.examTypes.includes(value.examType) ? value.examType : banks.examTypes[0];
 }
 function cbtqFillTermPicker(prefix, termLabel, withAll) {
   const session = document.getElementById(`${prefix}-session`).value;
@@ -2370,8 +2370,8 @@ async function cbtqInit() {
   if (!_cbtqBanks) {
     try {
       _cbtqBanks = await apiFetch('/api/cbt/question-banks');
-      // opens on this term's banks (mid-term and final); choose "All" to see every term
-      cbtqFillBankPickers('cbtq-f', { sessionLabel: _cbtqBanks.current?.sessionLabel || '', termLabel: _cbtqBanks.current?.termLabel || '', examType: '' }, true);
+      // opens on this term's mid-term bank; "All Sessions" / "All Terms" widen it
+      cbtqFillBankPickers('cbtq-f', { sessionLabel: _cbtqBanks.current?.sessionLabel || '', termLabel: _cbtqBanks.current?.termLabel || '', examType: 'Mid-Term Exam' }, true);
     } catch (err) {
       showToast(err.message);
     }
