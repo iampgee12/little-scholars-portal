@@ -2356,6 +2356,7 @@ function cbtqBankPickerChanged(prefix) {
   cbtqFillTermPicker(prefix, document.getElementById(`${prefix}-term`).value, prefix === 'cbtq-f' || prefix === 'cbtq-pf');
   if (prefix === 'cbtq-f') cbtqLoadQuestions();
   if (prefix === 'cbtq-pf') cbtqPullLoad();
+  cbtqShowDest(prefix);
 }
 // New questions go into the bank the list shows; where it shows "All", this term's mid-term
 function cbtqDefaultBank() {
@@ -2380,38 +2381,80 @@ async function cbtqInit() {
   try {
     const data = await apiFetch('/api/teacher/cbt/context');
     _cbtqContext = data.context || [];
-    const sel = document.getElementById('cbtq-context');
+    const classSel = document.getElementById('cbtq-class');
     if (!_cbtqContext.length) {
-      sel.innerHTML = '<option value="">No classes/subjects assigned to you yet</option>';
-      document.getElementById('cbtq-assignment-summary').textContent = 'No class and subject assignments are available for your teacher account.';
+      classSel.innerHTML = '<option value="">No classes assigned to you yet</option>';
+      document.getElementById('cbtq-subject').innerHTML = '<option value="">—</option>';
       document.getElementById('cbtq-list').innerHTML = '<div style="padding:20px;color:var(--text-3);">You have no class/subject assignments yet — ask the admin to assign you first.</div>';
       return;
     }
-    const previous = sel.value;
-    const groups = new Map();
-    _cbtqContext.forEach((context, index) => {
-      if (!groups.has(context.classCode)) groups.set(context.classCode, { label: context.classLabel, options: [] });
-      groups.get(context.classCode).options.push(`<option value="${index}">${escapeHtml(context.subjectName)}</option>`);
-    });
-    sel.innerHTML = [...groups.values()].map(group =>
-      `<optgroup label="${escapeHtml(group.label)}">${group.options.join('')}</optgroup>`
-    ).join('');
-    if (previous && _cbtqContext[previous]) sel.value = previous;
-    cbtqContextChanged();
+    // only the classes this teacher teaches
+    const previous = classSel.value;
+    const classes = [];
+    _cbtqContext.forEach(c => { if (!classes.some(x => x.code === c.classCode)) classes.push({ code: c.classCode, label: c.classLabel }); });
+    classSel.innerHTML = classes.map(c => `<option value="${escapeHtml(c.code)}">${escapeHtml(c.label)}</option>`).join('');
+    if (previous && classes.some(c => c.code === previous)) classSel.value = previous;
+    cbtqClassChanged();
   } catch (err) {
     showToast(err.message);
   }
 }
 
+// A class picked: its Subject list shows only the subjects this teacher teaches in it
+function cbtqClassChanged() {
+  const classCode = document.getElementById('cbtq-class').value;
+  const subjSel = document.getElementById('cbtq-subject');
+  const previous = subjSel.value;
+  const subjects = _cbtqContext.filter(c => c.classCode === classCode);
+  subjSel.innerHTML = subjects.map(c => `<option value="${c.subjectId}">${escapeHtml(c.subjectName)}</option>`).join('');
+  if (previous && subjects.some(c => String(c.subjectId) === previous)) subjSel.value = previous;
+  cbtqContextChanged();
+}
+
 function cbtqCurrentContext() {
-  const idx = Number(document.getElementById('cbtq-context').value);
-  return _cbtqContext[idx];
+  const classCode = document.getElementById('cbtq-class').value;
+  const subjectId = document.getElementById('cbtq-subject').value;
+  return _cbtqContext.find(c => c.classCode === classCode && String(c.subjectId) === subjectId);
 }
 
 function cbtqContextChanged() {
   const ctx = cbtqCurrentContext();
-  const summary = document.getElementById('cbtq-assignment-summary');
-  if (summary) summary.textContent = ctx ? `Class: ${ctx.classLabel} · Subject: ${ctx.subjectName}` : 'Choose one of your assigned classes and subjects.';
+  document.getElementById('cbtq-list-title').textContent = ctx ? `Questions — ${ctx.classLabel} · ${ctx.subjectName}` : 'Questions';
+  cbtqLoadQuestions();
+}
+
+// "Saving to: Year 3 — Diction · 2026/2027 · Term 3 · Mid-Term Exam" under an add window's bank pickers
+function cbtqShowDest(prefix) {
+  const el = document.getElementById(`${prefix}-dest`);
+  if (!el) return;
+  const ctx = cbtqCurrentContext();
+  el.innerHTML = ctx ? `Saving to: <strong>${escapeHtml(cbtqContextLabel(ctx))} · ${escapeHtml(cbtqBankText(cbtqPickedBank(prefix)))}</strong>` : '';
+}
+
+// The list is empty: show which other banks of this class and subject have questions,
+// each a link that switches the Session / Term / Exam pickers to it
+async function cbtqShowOtherBanks() {
+  const ctx = cbtqCurrentContext();
+  if (!ctx) return;
+  try {
+    const params = new URLSearchParams({ classCode: ctx.classCode, subjectId: ctx.subjectId });
+    const data = await apiFetch(`/api/teacher/cbt/questions?${params}`);
+    const counts = new Map();
+    (data.questions || []).filter(q => !q.archived).forEach(q => {
+      const key = JSON.stringify([q.sessionLabel, q.termLabel, q.examType]);
+      counts.set(key, (counts.get(key) || 0) + 1);
+    });
+    const el = document.getElementById('cbtq-other-banks');
+    if (!el || !counts.size || cbtqCurrentContext() !== ctx) return;
+    el.innerHTML = `<div style="margin:6px 0 4px;color:var(--text-2);">This subject has questions in:</div>` +
+      [...counts.entries()].map(([key, n]) => {
+        const [sessionLabel, termLabel, examType] = JSON.parse(key);
+        return `<button type="button" class="act-btn btn-exp" style="margin:3px;" onclick='cbtqGoToBank(${JSON.stringify({ sessionLabel, termLabel, examType }).replace(/'/g, '&#39;')})'>${escapeHtml(cbtqBankText({ sessionLabel, termLabel, examType }))} (${n})</button>`;
+      }).join('');
+  } catch { /* the hint is optional */ }
+}
+function cbtqGoToBank(bank) {
+  cbtqFillBankPickers('cbtq-f', bank, true);
   cbtqLoadQuestions();
 }
 
@@ -2444,9 +2487,11 @@ function cbtqRenderList() {
     : '';
   if (!_cbtqQuestions.length) {
     const bank = cbtqBankText(cbtqPickedBank('cbtq-f'));
-    list.innerHTML = `<div class="cbtq-empty">No questions yet for this class/subject${bank ? ` in ${escapeHtml(bank)}` : ''}.<br>
+    list.innerHTML = `<div class="cbtq-empty">No questions yet for this class/subject${bank ? ` in ${escapeHtml(bank)}` : ''}.
+      <div id="cbtq-other-banks"></div>
       <button class="post-btn" onclick="cbtqOpenModal()">&#xff0b; Add a Question</button>
       <button class="post-btn cbtq-bulk-btn" onclick="cbtqOpenBulk()">Add Many Questions</button></div>`;
+    cbtqShowOtherBanks();
     return;
   }
   list.innerHTML = _cbtqQuestions.map((q, i) => {
@@ -2529,6 +2574,7 @@ function cbtqOpenModal(id) {
   cbtqFillBankPickers('cbtq-b', editing
     ? { sessionLabel: editing.sessionLabel, termLabel: editing.termLabel, examType: editing.examType }
     : cbtqDefaultBank());
+  cbtqShowDest('cbtq-b');
   if (id) {
     const q = editing;
     if (!q) return;
@@ -2620,7 +2666,8 @@ function cbtqOpenPull() {
   // "Year 6 — Mathematics": the class shows even when the list is closed
   sel.innerHTML = '<option value="">Select class and subject</option>' +
     _cbtqContext.map((c, i) => `<option value="${i}">${escapeHtml(`${c.classLabel} — ${c.subjectName}`)}</option>`).join('');
-  sel.value = document.getElementById('cbtq-context').value;
+  const current = _cbtqContext.indexOf(cbtqCurrentContext());
+  sel.value = current >= 0 ? String(current) : '';
   cbtqFillBankPickers('cbtq-pf', { sessionLabel: _cbtqBanks?.current?.sessionLabel || '', termLabel: _cbtqBanks?.current?.termLabel || '', examType: 'Mid-Term Exam' }, true);
   // into: the bank the list shows, otherwise this term's final exam
   const f = cbtqPickedBank('cbtq-f');
@@ -2688,6 +2735,7 @@ function cbtqOpenBulk() {
   document.getElementById('cbtq-bulk-file').value = '';
   document.getElementById('cbtq-bulk-file-note').textContent = '';
   cbtqFillBankPickers('cbtq-bb', cbtqDefaultBank());
+  cbtqShowDest('cbtq-bb');
   cbtqBulkParse();
   document.getElementById('cbtq-bulk').style.display = 'flex';
   setTimeout(() => document.getElementById('cbtq-bulk-text').focus(), 50);
