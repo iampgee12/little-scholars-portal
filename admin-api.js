@@ -4350,8 +4350,48 @@ async function deleteExamScheduleEntry(id) {
 // ── E-CLASS: CBT QUESTION BANK ──
 
 let qbQuestions = [];
+// The sessions and terms a bank can be for, the exams (Mid-Term Exam / Final Exam) and the current term
+let qbBanks = { terms: [], examTypes: ['Mid-Term Exam', 'Final Exam'], current: null };
 
-function qbInit() {
+// Fills one set of Session / Term / Exam pickers (ids prefix-session, prefix-term,
+// prefix-exam). withAll adds "All" choices, for filtering the list.
+function qbFillBankPickers(prefix, value = {}, withAll = false) {
+  const sessions = [...new Set(qbBanks.terms.map(t => t.sessionLabel))];
+  if (value.sessionLabel && !sessions.includes(value.sessionLabel)) sessions.unshift(value.sessionLabel);
+  const sessSel = document.getElementById(`${prefix}-session`);
+  sessSel.innerHTML = (withAll ? '<option value="">All Sessions</option>' : '') +
+    sessions.map(s => `<option value="${escapeHtml(s)}">${escapeHtml(s)}</option>`).join('');
+  sessSel.value = value.sessionLabel ?? (withAll ? '' : sessions[0] || '');
+  qbFillTermPicker(prefix, value.termLabel, withAll);
+  const examSel = document.getElementById(`${prefix}-exam`);
+  examSel.innerHTML = (withAll ? '<option value="">Mid-Term and Final</option>' : '') +
+    qbBanks.examTypes.map(t => `<option value="${escapeHtml(t)}">${escapeHtml(t)}</option>`).join('');
+  examSel.value = value.examType ?? (withAll ? '' : qbBanks.examTypes[0]);
+}
+function qbFillTermPicker(prefix, termLabel, withAll) {
+  const session = document.getElementById(`${prefix}-session`).value;
+  const terms = [...new Set(qbBanks.terms.filter(t => !session || t.sessionLabel === session).map(t => t.termLabel))].sort();
+  if (termLabel && !terms.includes(termLabel)) terms.push(termLabel);
+  const termSel = document.getElementById(`${prefix}-term`);
+  termSel.innerHTML = (withAll ? '<option value="">All Terms</option>' : '') +
+    terms.map(t => `<option value="${escapeHtml(t)}">${escapeHtml(t)}</option>`).join('');
+  termSel.value = termLabel && terms.includes(termLabel) ? termLabel : (withAll ? '' : terms[0] || '');
+}
+function qbPickedBank(prefix) {
+  return {
+    sessionLabel: document.getElementById(`${prefix}-session`).value,
+    termLabel: document.getElementById(`${prefix}-term`).value,
+    examType: document.getElementById(`${prefix}-exam`).value,
+  };
+}
+const qbBankText = b => [b.sessionLabel, b.termLabel, b.examType].filter(Boolean).join(' · ');
+// a Session picker changed (prefix given): its Term list follows. The list's own filters reload it.
+function qbBankFilterChanged(prefix) {
+  if (prefix) qbFillTermPicker(prefix, document.getElementById(`${prefix}-term`).value, prefix === 'qb');
+  if ((!prefix || prefix === 'qb') && document.getElementById('qb-bank-card').style.display !== 'none') qbGoToBank();
+}
+
+async function qbInit() {
   if (!state.setup) return;
   const classSel = document.getElementById('qb-class');
   const subjSel = document.getElementById('qb-subject');
@@ -4359,6 +4399,9 @@ function qbInit() {
     (state.setup.classes || []).map(c => `<option value="${c.code}">${escapeHtml(c.label)}</option>`).join('');
   if (subjSel) fillSubjectsForClass('qb-subject', classSel?.value || '', 'Select Subject');
   document.getElementById('qb-bank-card').style.display = 'none';
+  try { qbBanks = await apiFetch('/api/cbt/question-banks'); } catch (err) { showToast(err.message); }
+  // opens on this term's banks (mid-term and final); choose "All" to see every term
+  qbFillBankPickers('qb', { sessionLabel: qbBanks.current?.sessionLabel || '', termLabel: qbBanks.current?.termLabel || '', examType: '' }, true);
 }
 
 async function qbGoToBank() {
@@ -4371,16 +4414,19 @@ async function qbGoToBank() {
   card.style.display = 'block';
   const classLabel = classSel.selectedOptions[0]?.textContent || classCode;
   const subjectName = subjSel.selectedOptions[0]?.textContent || '';
-  document.getElementById('qb-bank-title').textContent = `QUESTION BANK : ${subjectName.toUpperCase()} | ${classLabel.toUpperCase()}`;
+  const bank = qbPickedBank('qb');
+  document.getElementById('qb-bank-title').textContent =
+    `QUESTION BANK : ${subjectName.toUpperCase()} | ${classLabel.toUpperCase()} | ${(qbBankText(bank) || 'ALL SESSIONS, TERMS AND EXAMS').toUpperCase()}`;
   const tbody = document.getElementById('qb-tbody');
-  tbody.innerHTML = '<tr><td colspan="8" style="padding:20px;text-align:center;color:var(--text-3)">Loading…</td></tr>';
+  tbody.innerHTML = '<tr><td colspan="9" style="padding:20px;text-align:center;color:var(--text-3)">Loading…</td></tr>';
   try {
-    const data = await apiFetch(`/api/admin/cbt/questions?classCode=${encodeURIComponent(classCode)}&subjectId=${encodeURIComponent(subjectId)}`);
+    const params = new URLSearchParams({ classCode, subjectId, ...bank });
+    const data = await apiFetch(`/api/admin/cbt/questions?${params}`);
     qbQuestions = data.questions || [];
     qbPopulateTagFilter();
     qbRender();
   } catch (err) {
-    tbody.innerHTML = `<tr><td colspan="8" style="padding:20px;text-align:center;color:var(--red)">${escapeHtml(err.message)}</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="9" style="padding:20px;text-align:center;color:var(--red)">${escapeHtml(err.message)}</td></tr>`;
   }
 }
 
@@ -4420,7 +4466,9 @@ function qbRender() {
   if (toFilter) rows = rows.filter(r => r.createdAt <= toFilter + 'T23:59:59');
 
   if (!rows.length) {
-    tbody.innerHTML = '<tr><td colspan="8" style="padding:20px;text-align:center;color:var(--text-3)">No questions / match found</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="9" style="padding:20px;text-align:center;color:var(--text-3)">' + (qbQuestions.length
+      ? 'No questions match these filters'
+      : 'No questions in this bank yet. Add one, or pull questions in from another bank.') + '</td></tr>';
     pag.innerHTML = 'Showing 0 to 0 of 0 entries';
     return;
   }
@@ -4432,6 +4480,7 @@ function qbRender() {
         <a href="javascript:void(0)" onclick="qbOpenEditQuestion(${r.id})">${escapeHtml(r.questionText)}</a>
         <div style="font-size:11px;color:var(--text-3);">${r.marks} Mark${Number(r.marks) === 1 ? '' : 's'}${r.archived ? ' &middot; <span style="color:var(--red);">Archived</span>' : ''}</div>
       </td>
+      <td style="white-space:nowrap;font-size:12px;">${escapeHtml(r.sessionLabel || '')} · ${escapeHtml(r.termLabel || '')}<div style="color:var(--text-3);">${escapeHtml(r.examType || '')}</div></td>
       <td>${escapeHtml(r.questionType)}</td>
       <td>${r.optionCount || 0}</td>
       <td>${r.vetted ? '<span style="color:var(--green);font-weight:700;">Yes</span>' : '<span style="color:var(--text-3);">No</span>'}</td>
@@ -4460,6 +4509,7 @@ async function qbApplyBulk() {
   if (!ids.length) { showToast('Select at least one question'); return; }
   if (!action) { showToast('Choose an action'); return; }
   if (action === 'print') { qbPrintSelected(ids); return; }
+  if (action === 'copy') { qbOpenCopy(ids); return; }
   if (action === 'delete' && !await uiConfirm(`Delete ${ids.length} question(s)? This cannot be undone.`)) return;
   try {
     await apiFetch('/api/admin/cbt/questions/bulk', { method: 'POST', body: JSON.stringify({ ids, action }) });
@@ -4496,9 +4546,43 @@ function qbOpenNewQuestion() {
   document.getElementById('qbn-explanation').value = '';
   document.getElementById('qbn-type').value = 'Multiple Choice Question';
   document.getElementById('qbn-option-count').value = '4';
+  // saved into the bank being looked at (this term, mid-term, where the list shows "All")
+  const viewing = qbPickedBank('qb');
+  qbFillBankPickers('qbn', {
+    sessionLabel: viewing.sessionLabel || qbBanks.current?.sessionLabel,
+    termLabel: viewing.termLabel || qbBanks.current?.termLabel,
+    examType: viewing.examType || 'Mid-Term Exam',
+  });
   qbToggleOptionsUI();
   qbRenderOptionRows();
   document.getElementById('qb-question-modal').style.display = 'flex';
+}
+
+function qbOpenCopy(ids) {
+  qbCopyIds = ids;
+  document.getElementById('qbc-note').textContent =
+    `Copy ${ids.length} question${ids.length === 1 ? '' : 's'} into another bank of this class and subject. The originals stay where they are. Questions already in that bank are skipped.`;
+  qbFillBankPickers('qbc', { sessionLabel: qbBanks.current?.sessionLabel, termLabel: qbBanks.current?.termLabel, examType: 'Final Exam' });
+  document.getElementById('qb-copy-modal').style.display = 'flex';
+}
+let qbCopyIds = [];
+function qbCloseCopy() { document.getElementById('qb-copy-modal').style.display = 'none'; }
+async function qbSubmitCopy() {
+  const bank = qbPickedBank('qbc');
+  if (!bank.sessionLabel || !bank.termLabel || !bank.examType) { showToast('Choose the session, term and exam'); return; }
+  const btn = document.getElementById('qbc-save-btn');
+  btn.disabled = true;
+  try {
+    const data = await apiFetch('/api/admin/cbt/questions/copy', { method: 'POST', body: JSON.stringify({ ids: qbCopyIds, ...bank }) });
+    showToast(`${data.copied} question${data.copied === 1 ? '' : 's'} copied to ${qbBankText(bank)}` +
+      (data.skipped ? ` (${data.skipped} already there)` : ''));
+    qbCloseCopy();
+    qbGoToBank();
+  } catch (err) {
+    showToast(err.message);
+  } finally {
+    btn.disabled = false;
+  }
 }
 
 function qbOpenEditQuestion(id) {
@@ -4514,6 +4598,7 @@ function qbOpenEditQuestion(id) {
   document.getElementById('qbn-explanation').value = q.answerExplanation || '';
   document.getElementById('qbn-type').value = q.questionType;
   document.getElementById('qbn-option-count').value = String(Math.max(1, (q.options || []).length || 4));
+  qbFillBankPickers('qbn', { sessionLabel: q.sessionLabel, termLabel: q.termLabel, examType: q.examType });
   qbToggleOptionsUI();
   qbRenderOptionRows(q.options || []);
   document.getElementById('qb-question-modal').style.display = 'flex';
@@ -4561,7 +4646,9 @@ async function qbSubmitQuestion() {
     })).filter(o => o.text);
   }
   if (!questionText) { showToast('Question text is required'); return; }
-  const payload = { classCode, subjectId, questionType, questionText, marks, helperHint, tags, answerExplanation, options };
+  const bank = qbPickedBank('qbn');
+  if (!bank.sessionLabel || !bank.termLabel || !bank.examType) { showToast('Choose the question bank (session, term and exam)'); return; }
+  const payload = { classCode, subjectId, questionType, questionText, marks, helperHint, tags, answerExplanation, options, ...bank };
   try {
     if (id) {
       await apiFetch(`/api/admin/cbt/questions/${id}`, { method: 'PUT', body: JSON.stringify(payload) });
@@ -4664,7 +4751,7 @@ async function csInit() {
   if (csForExam) csForExam.innerHTML = '<option value="">All</option>' +
     (state.setup.examTypes || []).map(t => `<option value="${escapeHtml(t)}">${escapeHtml(t)}</option>`).join('');
   const csnForExam = document.getElementById('csn-for-exam');
-  if (csnForExam) csnForExam.innerHTML = '<option value="">— Select —</option>' +
+  if (csnForExam) csnForExam.innerHTML = '<option value="">Mid-Term and Final</option>' +
     (state.setup.examTypes || []).map(t => `<option value="${escapeHtml(t)}">${escapeHtml(t)}</option>`).join('');
   const classesWrap = document.getElementById('csn-classes');
   if (classesWrap) classesWrap.innerHTML = (state.setup.classes || []).filter(c => !c.archived).map(c => `
@@ -4674,7 +4761,10 @@ async function csInit() {
   `).join('');
   try {
     const data = await apiFetch('/api/admin/academic-sessions');
+    csTerms = data.sessions || [];
     const sessions = [...new Set((data.sessions || []).map(s => s.sessionLabel))];
+    const newSess = document.getElementById('csn-session');
+    if (newSess) newSess.innerHTML = sessions.map(s => `<option value="${escapeHtml(s)}">${escapeHtml(s)}</option>`).join('');
     const sessSel = document.getElementById('cs-session');
     if (sessSel) {
       sessSel.innerHTML = '<option value="">All</option>' + sessions.map(s => `<option value="${escapeHtml(s)}">${escapeHtml(s)}</option>`).join('');
@@ -4728,10 +4818,20 @@ async function csLoadSchedules() {
   }
 }
 
+// the school's sessions and terms, so a schedule's labels match its question bank exactly
+let csTerms = [];
+function csFillTermPicker(termLabel) {
+  const session = document.getElementById('csn-session').value;
+  const terms = [...new Set(csTerms.filter(t => t.sessionLabel === session).map(t => t.termLabel))].sort();
+  const sel = document.getElementById('csn-term');
+  sel.innerHTML = terms.map(t => `<option value="${escapeHtml(t)}">${escapeHtml(t)}</option>`).join('');
+  if (termLabel && terms.includes(termLabel)) sel.value = termLabel;
+}
+
 function csOpenNew() {
   document.getElementById('csn-title').value = '';
   document.getElementById('csn-session').value = state.setup?.academic?.sessionLabel || '';
-  document.getElementById('csn-term').value = state.setup?.academic?.termLabel || '';
+  csFillTermPicker(state.setup?.academic?.termLabel || '');
   document.getElementById('csn-for-exam').value = '';
   document.getElementById('csn-start-date').value = '';
   document.querySelectorAll('.csn-class-check').forEach(cb => cb.checked = false);

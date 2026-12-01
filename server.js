@@ -1972,19 +1972,19 @@ security.startBackups();
 // Offline (LAN) CBT: exam packs, exam-server kit, results upload, exam mode
 const cbtOffline = createCbtOffline({
   db, one, all, run, ensureColumn, cleanText, readJson, sendJson, requireUser, zipFiles: enrolment.zipFiles,
-  markCbtAttempt, valueFromMeta, setMeta, ROOT, EXAM_MODE, PORT,
+  markCbtAttempt, valueFromMeta, setMeta, ROOT, EXAM_MODE, PORT, paperQuestionSql,
 });
 cbtOffline.createSchema();
 // Exam servers connected to the portal with keys (sync down, push results up)
 const examSync = createExamSync({
   db, one, all, run, ensureColumn, cleanText, readJson, sendJson, requireUser, valueFromMeta, setMeta,
-  adminLevel, schoolInfoFromMeta, ROOT, DATA_DIR, UPLOAD_DIR, EXAM_MODE, cbtOffline,
+  adminLevel, schoolInfoFromMeta, ROOT, DATA_DIR, UPLOAD_DIR, EXAM_MODE, cbtOffline, paperQuestionSql,
 });
 examSync.createSchema();
 // CBT trial runs: Try as a pupil online; trial papers, testers and /check on the exam computer
 const cbtTrial = createCbtTrial({
   db, one, all, run, ensureColumn, cleanText, readJson, sendJson, requireUser, sessionUser, hashPassword,
-  initialsFromName, firstNameFromName, valueFromMeta, setMeta, EXAM_MODE, cbtOffline,
+  initialsFromName, firstNameFromName, valueFromMeta, setMeta, EXAM_MODE, cbtOffline, paperQuestionRows,
 });
 cbtTrial.createSchema();
 cbtTrial.ensureDefaultTesters();
@@ -1996,6 +1996,115 @@ enrolment.onClassChange(id => studentsMod.recordHistory(id));
 // before they were usable. That approval step was removed — any question
 // created before this change should still work immediately.
 run('UPDATE cbt_questions SET vetted = 1 WHERE vetted = 0');
+// Question banks: every question is filed under a session, a term and an exam
+// (Mid-Term Exam or Final Exam). Questions saved before banks existed (or copied
+// in without one) go into the current session and term, as Mid-Term Exam.
+ensureColumn('cbt_questions', 'session_label', 'TEXT');
+ensureColumn('cbt_questions', 'term_label', 'TEXT');
+ensureColumn('cbt_questions', 'exam_type', 'TEXT');
+{
+  const current = activeAcademic();
+  if (current) {
+    run(`UPDATE cbt_questions SET session_label = ? WHERE COALESCE(session_label, '') = ''`, current.sessionLabel);
+    run(`UPDATE cbt_questions SET term_label = ? WHERE COALESCE(term_label, '') = ''`, current.termLabel);
+  }
+  run(`UPDATE cbt_questions SET exam_type = 'Mid-Term Exam' WHERE COALESCE(exam_type, '') = ''`);
+}
+
+// ── CBT QUESTION BANKS ──
+// A bank is one class and subject + session + term + exam. An exam paper (a
+// cbt_schedule_subjects row) uses only the bank of its own schedule's session,
+// term and "For Exam"; a schedule with no exam type set uses both of that term's
+// banks. Labels are compared loosely ("2025-2026" = "2025/2026", any case).
+function bankLabelSql(col) {
+  return `REPLACE(LOWER(TRIM(COALESCE(${col}, ''))), '-', '/')`;
+}
+// SQL condition: question `q` is in the bank of paper `ss`
+function paperBankSql(q = 'q', ss = 'ss') {
+  return `${q}.class_code = ${ss}.class_code AND ${q}.subject_id = ${ss}.subject_id
+    AND EXISTS (SELECT 1 FROM cbt_schedules bk WHERE bk.id = ${ss}.schedule_id
+      AND ${bankLabelSql(`${q}.session_label`)} = ${bankLabelSql('bk.session_label')}
+      AND ${bankLabelSql(`${q}.term_label`)} = ${bankLabelSql('bk.term_label')}
+      AND (COALESCE(bk.for_exam, '') = '' OR ${q}.exam_type = bk.for_exam))`;
+}
+// SQL condition: question `q` is served to pupils in paper `ss` (in its bank, and live)
+function paperQuestionSql(q = 'q', ss = 'ss') {
+  return `${paperBankSql(q, ss)} AND ${q}.question_type = 'Multiple Choice Question' AND ${q}.vetted = 1 AND ${q}.archived = 0`;
+}
+// The bank a request names: { sessionLabel, termLabel, examType }, or an error
+function readQuestionBank(source) {
+  const get = key => cleanText(typeof source.get === 'function' ? source.get(key) : source[key]);
+  const bank = { sessionLabel: get('sessionLabel'), termLabel: get('termLabel'), examType: get('examType') };
+  if (!bank.sessionLabel || !bank.termLabel || !bank.examType) return { error: 'Choose the session, term and exam (mid-term or final) for this question bank' };
+  if (!EXAM_TYPES.includes(bank.examType)) return { error: 'The exam must be Mid-Term Exam or Final Exam' };
+  return { bank };
+}
+// SQL filter for a question list: any of session / term / exam may be left as "All"
+function bankFilterSql(source, q = 'q') {
+  const clauses = [];
+  const args = [];
+  const session = cleanText(source.get('sessionLabel'));
+  const term = cleanText(source.get('termLabel'));
+  const exam = cleanText(source.get('examType'));
+  if (session) { clauses.push(`${bankLabelSql(`${q}.session_label`)} = ${bankLabelSql('?')}`); args.push(session); }
+  if (term) { clauses.push(`${bankLabelSql(`${q}.term_label`)} = ${bankLabelSql('?')}`); args.push(term); }
+  if (exam) { clauses.push(`${q}.exam_type = ?`); args.push(exam); }
+  return { sql: clauses.map(c => ` AND ${c}`).join(''), args };
+}
+// "Pull" questions into another bank: each is copied (same class and subject) and the
+// original stays where it was. A question already in that bank (same wording) is skipped.
+function copyQuestionsToBank(questions, bank, userId) {
+  let copied = 0;
+  let skipped = 0;
+  const now = new Date().toISOString();
+  db.exec('BEGIN');
+  try {
+    for (const q of questions) {
+      const already = one(
+        `SELECT id FROM cbt_questions WHERE class_code = ? AND subject_id = ? AND question_text = ?
+           AND ${bankLabelSql('session_label')} = ${bankLabelSql('?')} AND ${bankLabelSql('term_label')} = ${bankLabelSql('?')} AND exam_type = ?`,
+        q.class_code, q.subject_id, q.question_text, bank.sessionLabel, bank.termLabel, bank.examType
+      );
+      if (already) { skipped += 1; continue; }
+      run(
+        `INSERT INTO cbt_questions (class_code, subject_id, question_type, question_text, marks, options, helper_hint, tags,
+           answer_explanation, vetted, created_by, created_at, session_label, term_label, exam_type)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)`,
+        q.class_code, q.subject_id, q.question_type, q.question_text, q.marks, q.options, q.helper_hint, q.tags,
+        q.answer_explanation, userId, now, bank.sessionLabel, bank.termLabel, bank.examType
+      );
+      copied += 1;
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+  return { copied, skipped };
+}
+// The sessions and terms a bank can be for: the school's terms, plus any older ones questions still use
+function questionBankTerms() {
+  const seen = new Set();
+  const terms = [];
+  const add = (sessionLabel, termLabel) => {
+    const key = `${sessionLabel}|${termLabel}`.toLowerCase().replace(/-/g, '/');
+    if (!sessionLabel || !termLabel || seen.has(key)) return;
+    seen.add(key);
+    terms.push({ sessionLabel, termLabel });
+  };
+  all('SELECT session_label AS s, term_label AS t FROM academic_terms').forEach(r => add(r.s, r.t));
+  all('SELECT DISTINCT session_label AS s, term_label AS t FROM cbt_questions').forEach(r => add(r.s, r.t));
+  return terms.sort((a, b) => b.sessionLabel.localeCompare(a.sessionLabel) || a.termLabel.localeCompare(b.termLabel));
+}
+
+// The questions pupils get in one paper, in the order they are served
+function paperQuestionRows(scheduleSubjectId, columns = 'q.id, q.question_text AS questionText, q.marks, q.options') {
+  return all(
+    `SELECT ${columns} FROM cbt_questions q JOIN cbt_schedule_subjects ss ON ss.id = ?
+     WHERE ${paperQuestionSql()} ORDER BY q.id`,
+    scheduleSubjectId
+  );
+}
 
 function sendJson(res, status, data, extraHeaders = {}) {
   const body = JSON.stringify(data);
@@ -4038,12 +4147,7 @@ function flushAnswers() {
 // submitted and records the score. Shared by the student Submit button, the
 // exam computer closing a paper, and uploading offline (LAN) results.
 function markCbtAttempt(scheduleSubjectId, studentId, attemptId, recordedBy, submittedAt = new Date().toISOString()) {
-  const ss = one('SELECT class_code AS classCode, subject_id AS subjectId FROM cbt_schedule_subjects WHERE id = ?', scheduleSubjectId);
-  const questions = all(
-    `SELECT id, marks, options FROM cbt_questions
-     WHERE class_code = ? AND subject_id = ? AND question_type = 'Multiple Choice Question' AND vetted = 1 AND archived = 0`,
-    ss.classCode, ss.subjectId
-  );
+  const questions = paperQuestionRows(scheduleSubjectId, 'q.id, q.marks, q.options');
   const answered = new Map(
     all('SELECT question_id AS questionId, selected_option AS selectedOption FROM cbt_attempt_answers WHERE attempt_id = ?', attemptId)
       .map(a => [a.questionId, a.selectedOption])
@@ -5074,12 +5178,8 @@ async function handleApi(req, res, url) {
              ss.exam_time AS examTime, ss.status,
              sub.id AS subjectId, sub.name AS subjectName,
              sc.title AS scheduleTitle, sc.session_label AS sessionLabel, sc.term_label AS termLabel,
-             (SELECT COUNT(*) FROM cbt_questions q
-                WHERE q.class_code = ss.class_code AND q.subject_id = ss.subject_id
-                  AND q.question_type = 'Multiple Choice Question' AND q.vetted = 1 AND q.archived = 0) AS questionCount,
-             (SELECT COALESCE(SUM(q.marks), 0) FROM cbt_questions q
-                WHERE q.class_code = ss.class_code AND q.subject_id = ss.subject_id
-                  AND q.question_type = 'Multiple Choice Question' AND q.vetted = 1 AND q.archived = 0) AS paperMarks,
+             (SELECT COUNT(*) FROM cbt_questions q WHERE ${paperQuestionSql()}) AS questionCount,
+             (SELECT COALESCE(SUM(q.marks), 0) FROM cbt_questions q WHERE ${paperQuestionSql()}) AS paperMarks,
              a.id AS attemptId, a.started_at AS startedAt, a.submitted_at AS submittedAt,
              sc2.score, sc2.total_marks AS totalMarks
       FROM cbt_schedule_subjects ss
@@ -5147,13 +5247,7 @@ async function handleApi(req, res, url) {
       attempt = { id: Number(inserted.lastInsertRowid), startedAt: new Date().toISOString(), submittedAt: null };
     }
 
-    const questions = all(
-      `SELECT id, question_text AS questionText, marks, options
-       FROM cbt_questions
-       WHERE class_code = ? AND subject_id = ? AND question_type = 'Multiple Choice Question' AND vetted = 1 AND archived = 0
-       ORDER BY id`,
-      ss.classCode, ss.subjectId
-    ).map(q => {
+    const questions = paperQuestionRows(scheduleSubjectId).map(q => {
       let options = [];
       try { options = q.options ? JSON.parse(q.options) : []; } catch { options = []; }
       return { id: q.id, questionText: q.questionText, marks: q.marks, options: options.map(o => o.text) };
@@ -5998,14 +6092,16 @@ async function handleApi(req, res, url) {
     if (!teacherOwnsCbtContext(user.id, classCode, subjectId)) {
       return sendJson(res, 403, { error: 'You are not assigned to this class/subject' });
     }
+    const filter = bankFilterSql(url.searchParams);
     const rows = all(
       `SELECT q.id, q.question_text AS questionText, q.marks, q.options, q.archived,
+              q.session_label AS sessionLabel, q.term_label AS termLabel, q.exam_type AS examType,
               q.created_by AS createdBy, u.name AS createdByName, q.created_at AS createdAt
        FROM cbt_questions q
        LEFT JOIN users u ON u.id = q.created_by
-       WHERE q.class_code = ? AND q.subject_id = ? AND q.question_type = 'Multiple Choice Question'
+       WHERE q.class_code = ? AND q.subject_id = ? AND q.question_type = 'Multiple Choice Question'${filter.sql}
        ORDER BY q.created_at DESC`,
-      classCode, subjectId
+      classCode, subjectId, ...filter.args
     ).map(r => ({
       ...r,
       options: (() => { try { return r.options ? JSON.parse(r.options) : []; } catch { return []; } })(),
@@ -6037,10 +6133,13 @@ async function handleApi(req, res, url) {
     if (!options.some(o => o.correct)) {
       return sendJson(res, 400, { error: 'Mark one option as the correct answer' });
     }
+    const { bank, error: bankError } = readQuestionBank(body);
+    if (bankError) return sendJson(res, 400, { error: bankError });
     run(
-      `INSERT INTO cbt_questions (class_code, subject_id, question_type, question_text, marks, options, vetted, created_by, created_at)
-       VALUES (?, ?, 'Multiple Choice Question', ?, ?, ?, 1, ?, ?)`,
-      classCode, subjectId, questionText, marks, JSON.stringify(options), user.id, new Date().toISOString()
+      `INSERT INTO cbt_questions (class_code, subject_id, question_type, question_text, marks, options, vetted, created_by, created_at, session_label, term_label, exam_type)
+       VALUES (?, ?, 'Multiple Choice Question', ?, ?, ?, 1, ?, ?, ?, ?, ?)`,
+      classCode, subjectId, questionText, marks, JSON.stringify(options), user.id, new Date().toISOString(),
+      bank.sessionLabel, bank.termLabel, bank.examType
     );
     return sendJson(res, 200, { ok: true });
   }
@@ -6059,6 +6158,8 @@ async function handleApi(req, res, url) {
       return sendJson(res, 403, { error: 'You are not assigned to this class/subject' });
     }
     if (!questions.length) return sendJson(res, 400, { error: 'No questions to add' });
+    const { bank, error: bankError } = readQuestionBank(body);
+    if (bankError) return sendJson(res, 400, { error: bankError });
     if (questions.length > 200) return sendJson(res, 400, { error: 'Add at most 200 questions at a time' });
     const cleaned = [];
     for (const [i, q] of questions.entries()) {
@@ -6078,9 +6179,10 @@ async function handleApi(req, res, url) {
     db.exec('BEGIN');
     try {
       cleaned.forEach(q => run(
-        `INSERT INTO cbt_questions (class_code, subject_id, question_type, question_text, marks, options, vetted, created_by, created_at)
-         VALUES (?, ?, 'Multiple Choice Question', ?, ?, ?, 1, ?, ?)`,
-        classCode, subjectId, q.questionText, q.marks, JSON.stringify(q.options), user.id, now
+        `INSERT INTO cbt_questions (class_code, subject_id, question_type, question_text, marks, options, vetted, created_by, created_at, session_label, term_label, exam_type)
+         VALUES (?, ?, 'Multiple Choice Question', ?, ?, ?, 1, ?, ?, ?, ?, ?)`,
+        classCode, subjectId, q.questionText, q.marks, JSON.stringify(q.options), user.id, now,
+        bank.sessionLabel, bank.termLabel, bank.examType
       ));
       db.exec('COMMIT');
     } catch (err) {
@@ -6088,6 +6190,22 @@ async function handleApi(req, res, url) {
       throw err;
     }
     return sendJson(res, 200, { ok: true, added: cleaned.length });
+  }
+
+  // Pull questions into another bank of the same class and subject (copies; originals stay)
+  if (req.method === 'POST' && url.pathname === '/api/teacher/cbt/questions/copy') {
+    const user = requireUser(req, res, 'teacher');
+    if (!user) return;
+    const body = await readJson(req);
+    const ids = Array.isArray(body.ids) ? [...new Set(body.ids.map(Number).filter(Number.isFinite))] : [];
+    if (!ids.length) return sendJson(res, 400, { error: 'Select at least one question' });
+    const { bank, error: bankError } = readQuestionBank(body);
+    if (bankError) return sendJson(res, 400, { error: bankError });
+    const questions = all(`SELECT * FROM cbt_questions WHERE id IN (${ids.map(() => '?').join(',')}) ORDER BY id`, ...ids);
+    if (questions.some(q => !teacherOwnsCbtContext(user.id, q.class_code, q.subject_id))) {
+      return sendJson(res, 403, { error: 'You can only copy questions for your own classes and subjects' });
+    }
+    return sendJson(res, 200, { ok: true, ...copyQuestionsToBank(questions, bank, user.id) });
   }
 
   // Word (.docx) upload for "Add Many Questions": returns the document's text,
@@ -6131,9 +6249,11 @@ async function handleApi(req, res, url) {
     if (!questionText) return sendJson(res, 400, { error: 'Question text is required' });
     if (!options.length || options.length > 6) return sendJson(res, 400, { error: 'Add 1 to 6 answer options' });
     if (!options.some(o => o.correct)) return sendJson(res, 400, { error: 'Mark one option as the correct answer' });
+    const { bank, error: bankError } = readQuestionBank(body);
+    if (bankError) return sendJson(res, 400, { error: bankError });
     run(
-      'UPDATE cbt_questions SET question_text = ?, marks = ?, options = ? WHERE id = ?',
-      questionText, marks, JSON.stringify(options), id
+      'UPDATE cbt_questions SET question_text = ?, marks = ?, options = ?, session_label = ?, term_label = ?, exam_type = ? WHERE id = ?',
+      questionText, marks, JSON.stringify(options), bank.sessionLabel, bank.termLabel, bank.examType, id
     );
     return sendJson(res, 200, { ok: true });
   }
@@ -7160,16 +7280,18 @@ async function handleApi(req, res, url) {
     const classCode = cleanText(url.searchParams.get('classCode')).toUpperCase();
     const subjectId = Number(url.searchParams.get('subjectId'));
     if (!classCode || !subjectId) return sendJson(res, 400, { error: 'Class and subject are required' });
+    const filter = bankFilterSql(url.searchParams);
     const rows = all(`
       SELECT q.id, q.question_text AS questionText, q.question_type AS questionType, q.marks,
              q.options, q.helper_hint AS helperHint, q.tags, q.answer_explanation AS answerExplanation,
              q.vetted, q.taken_before AS takenBefore, q.archived,
+             q.session_label AS sessionLabel, q.term_label AS termLabel, q.exam_type AS examType,
              q.created_at AS createdAt, u.name AS addedBy
       FROM cbt_questions q
       LEFT JOIN users u ON u.id = q.created_by
-      WHERE q.class_code = ? AND q.subject_id = ?
+      WHERE q.class_code = ? AND q.subject_id = ?${filter.sql}
       ORDER BY q.created_at DESC
-    `, classCode, subjectId);
+    `, classCode, subjectId, ...filter.args);
     const questions = rows.map(r => {
       let options = [];
       try { options = r.options ? JSON.parse(r.options) : []; } catch { options = []; }
@@ -7213,13 +7335,15 @@ async function handleApi(req, res, url) {
     if (!one('SELECT id FROM subjects WHERE id = ?', subjectId)) {
       return sendJson(res, 400, { error: 'Subject does not exist' });
     }
+    const { bank, error: bankError } = readQuestionBank(body);
+    if (bankError) return sendJson(res, 400, { error: bankError });
     run(
-      `INSERT INTO cbt_questions (class_code, subject_id, question_type, question_text, marks, options, helper_hint, tags, answer_explanation, vetted, created_by, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+      `INSERT INTO cbt_questions (class_code, subject_id, question_type, question_text, marks, options, helper_hint, tags, answer_explanation, vetted, created_by, created_at, session_label, term_label, exam_type)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)`,
       classCode, subjectId, questionType, questionText, marks,
       options.length ? JSON.stringify(options) : null,
       helperHint || null, tags || null, answerExplanation || null,
-      user.id, new Date().toISOString()
+      user.id, new Date().toISOString(), bank.sessionLabel, bank.termLabel, bank.examType
     );
     return sendJson(res, 200, { ok: true });
   }
@@ -7247,11 +7371,15 @@ async function handleApi(req, res, url) {
     if (questionType === 'Multiple Choice Question' && (!options.length || !options.some(o => o.correct))) {
       return sendJson(res, 400, { error: 'Multiple choice questions need options with a correct answer marked' });
     }
+    const { bank, error: bankError } = readQuestionBank(body);
+    if (bankError) return sendJson(res, 400, { error: bankError });
     run(
-      `UPDATE cbt_questions SET question_type = ?, question_text = ?, marks = ?, options = ?, helper_hint = ?, tags = ?, answer_explanation = ?
+      `UPDATE cbt_questions SET question_type = ?, question_text = ?, marks = ?, options = ?, helper_hint = ?, tags = ?, answer_explanation = ?,
+         session_label = ?, term_label = ?, exam_type = ?
        WHERE id = ?`,
       questionType, questionText, marks, options.length ? JSON.stringify(options) : null,
-      helperHint || null, tags || null, answerExplanation || null, id
+      helperHint || null, tags || null, answerExplanation || null,
+      bank.sessionLabel, bank.termLabel, bank.examType, id
     );
     return sendJson(res, 200, { ok: true });
   }
@@ -7271,6 +7399,26 @@ async function handleApi(req, res, url) {
     if (!existing) return sendJson(res, 404, { error: 'Question not found' });
     run('UPDATE cbt_questions SET vetted = ? WHERE id = ?', existing.vetted ? 0 : 1, id);
     return sendJson(res, 200, { ok: true });
+  }
+
+  // The sessions, terms and exams a question bank can be for (admins and teachers)
+  if (req.method === 'GET' && url.pathname === '/api/cbt/question-banks') {
+    const user = requireUser(req, res);
+    if (!user) return;
+    if (!['admin', 'teacher'].includes(user.role)) return sendJson(res, 403, { error: 'Not allowed' });
+    return sendJson(res, 200, { terms: questionBankTerms(), examTypes: EXAM_TYPES, current: activeAcademic() || null });
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/admin/cbt/questions/copy') {
+    const user = requireUser(req, res, 'admin');
+    if (!user) return;
+    const body = await readJson(req);
+    const ids = Array.isArray(body.ids) ? [...new Set(body.ids.map(Number).filter(Number.isFinite))] : [];
+    if (!ids.length) return sendJson(res, 400, { error: 'Select at least one question' });
+    const { bank, error: bankError } = readQuestionBank(body);
+    if (bankError) return sendJson(res, 400, { error: bankError });
+    const questions = all(`SELECT * FROM cbt_questions WHERE id IN (${ids.map(() => '?').join(',')}) ORDER BY id`, ...ids);
+    return sendJson(res, 200, { ok: true, ...copyQuestionsToBank(questions, bank, user.id) });
   }
 
   if (req.method === 'POST' && url.pathname === '/api/admin/cbt/questions/bulk') {
@@ -7463,7 +7611,7 @@ async function handleApi(req, res, url) {
              sc.title AS scheduleTitle, sc.session_label AS sessionLabel, sc.term_label AS termLabel,
              (SELECT COUNT(*) FROM cbt_scores WHERE schedule_subject_id = ss.id) AS submissionCount,
              (SELECT COUNT(*) FROM students st WHERE st.class_code = ss.class_code) AS candidateCount,
-             (SELECT COUNT(*) FROM cbt_questions q WHERE q.class_code = ss.class_code AND q.subject_id = ss.subject_id AND q.archived = 0) AS questionCount
+             (SELECT COUNT(*) FROM cbt_questions q WHERE ${paperBankSql()} AND q.archived = 0) AS questionCount
       FROM cbt_schedule_subjects ss
       JOIN cbt_schedules sc ON sc.id = ss.schedule_id
       JOIN classes c ON c.code = ss.class_code

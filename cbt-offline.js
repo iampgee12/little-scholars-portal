@@ -18,7 +18,7 @@ const RESULTS_FORMAT = 'ucs-cbt-results';
 function createCbtOffline(deps) {
   const {
     db, one, all, run, ensureColumn, cleanText, readJson, sendJson, requireUser, zipFiles,
-    markCbtAttempt, valueFromMeta, setMeta, ROOT, EXAM_MODE, PORT,
+    markCbtAttempt, valueFromMeta, setMeta, ROOT, EXAM_MODE, PORT, paperQuestionSql,
   } = deps;
 
   function createSchema() {
@@ -154,9 +154,10 @@ function createCbtOffline(deps) {
     if (schedules.length !== ids.length) throw new Error('One of the chosen schedules no longer exists');
     const papers = all(`SELECT * FROM cbt_schedule_subjects WHERE schedule_id IN (${marks}) AND mode = 'Computer Based'`, ...ids);
     if (!papers.length) throw new Error('The chosen schedules have no Computer Based papers');
-    const pairs = new Set(papers.map(p => `${p.class_code}|${p.subject_id}`));
-    const questions = all("SELECT * FROM cbt_questions WHERE question_type = 'Multiple Choice Question' AND vetted = 1 AND archived = 0")
-      .filter(q => pairs.has(`${q.class_code}|${q.subject_id}`));
+    // only the questions in these papers' banks (their session, term and exam)
+    const questions = all(`SELECT DISTINCT q.* FROM cbt_questions q JOIN cbt_schedule_subjects ss
+                           ON ss.schedule_id IN (${marks}) AND ss.mode = 'Computer Based'
+                           WHERE ${paperQuestionSql()} ORDER BY q.id`, ...ids);
     const classCodes = [...new Set(papers.map(p => p.class_code))];
     const students = all(`SELECT * FROM students WHERE class_code IN (${classCodes.map(() => '?').join(',')})`, ...classCodes)
       .filter(s => !s.archived && (!s.status || s.status === 'active'));
@@ -345,8 +346,7 @@ function createCbtOffline(deps) {
     return all(`
       SELECT ss.id, ss.status, ss.duration_minutes AS durationMinutes, ss.exam_date AS examDate, ss.exam_time AS examTime,
              ss.class_code AS classCode, c.label AS classLabel, ca.name AS armName, sub.name AS subjectName, sc.title AS scheduleTitle,
-             (SELECT COUNT(*) FROM cbt_questions q WHERE q.class_code = ss.class_code AND q.subject_id = ss.subject_id
-                AND q.question_type = 'Multiple Choice Question' AND q.vetted = 1 AND q.archived = 0) AS questions,
+             (SELECT COUNT(*) FROM cbt_questions q WHERE ${paperQuestionSql()}) AS questions,
              (SELECT COUNT(*) FROM students st WHERE st.class_code = ss.class_code AND (ss.class_arm_id IS NULL OR st.class_arm_id = ss.class_arm_id)) AS pupils,
              (SELECT COUNT(*) FROM cbt_attempts a WHERE a.schedule_subject_id = ss.id) AS started,
              (SELECT COUNT(*) FROM cbt_attempts a WHERE a.schedule_subject_id = ss.id AND a.submitted_at IS NOT NULL) AS submitted

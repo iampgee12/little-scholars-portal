@@ -27,7 +27,7 @@ const LETTER = i => String.fromCharCode(65 + i);
 function createCbtTrial(deps) {
   const {
     db, one, all, run, ensureColumn, cleanText, readJson, sendJson, requireUser, sessionUser, hashPassword,
-    initialsFromName, firstNameFromName, valueFromMeta, setMeta, EXAM_MODE, cbtOffline,
+    initialsFromName, firstNameFromName, valueFromMeta, setMeta, EXAM_MODE, cbtOffline, paperQuestionRows,
   } = deps;
 
   function createSchema() {
@@ -68,14 +68,21 @@ function createCbtTrial(deps) {
   }
 
   // ── questions, and the report that checks them ──
-  // The same questions, in the same order, as pupils are served
-  function paperQuestions(classCode, subjectId) {
-    return all(
+  // The same questions, in the same order, as pupils are served. A trial paper on the
+  // exam computer is a real paper ({ scheduleSubjectId }), so it uses that paper's bank.
+  // "Try as a pupil" is a class and subject: it uses the bank of that subject's latest
+  // computer-based exam, or every live question when none is scheduled yet.
+  function paperQuestions(paper) {
+    const ssId = paper.scheduleSubjectId || one(
+      `SELECT id FROM cbt_schedule_subjects WHERE class_code = ? AND subject_id = ? AND mode = 'Computer Based'
+       ORDER BY id DESC LIMIT 1`, paper.classCode, paper.subjectId)?.id;
+    const rows = ssId ? paperQuestionRows(ssId) : all(
       `SELECT id, question_text AS questionText, marks, options FROM cbt_questions
        WHERE class_code = ? AND subject_id = ? AND question_type = 'Multiple Choice Question' AND vetted = 1 AND archived = 0
        ORDER BY id`,
-      classCode, subjectId
-    ).map(q => {
+      paper.classCode, paper.subjectId
+    );
+    return rows.map(q => {
       let options = [];
       try { options = q.options ? JSON.parse(q.options) : []; } catch { options = []; }
       return { ...q, options: Array.isArray(options) ? options : [] };
@@ -120,11 +127,10 @@ function createCbtTrial(deps) {
     return { score, totalMarks, items };
   }
 
-  const paperStats = (classCode, subjectId) => one(
-    `SELECT COUNT(*) AS questionCount, COALESCE(SUM(marks), 0) AS paperMarks FROM cbt_questions
-     WHERE class_code = ? AND subject_id = ? AND question_type = 'Multiple Choice Question' AND vetted = 1 AND archived = 0`,
-    classCode, subjectId
-  );
+  const paperStats = paper => {
+    const questions = paperQuestions(paper);
+    return { questionCount: questions.length, paperMarks: questions.reduce((sum, q) => sum + (Number(q.marks) || 0), 0) };
+  };
 
   // ── ONLINE: Try as a pupil (teachers and admins) ──
   function tryUser(req, res) {
@@ -142,7 +148,7 @@ function createCbtTrial(deps) {
              FROM teacher_assignments ta JOIN classes c ON c.code = ta.class_code JOIN subjects s ON s.id = ta.subject_id
              WHERE ta.teacher_id = ? ORDER BY c.rowid, s.name`, user.id);
     return rows.map(r => {
-      const stats = paperStats(r.classCode, r.subjectId);
+      const stats = paperStats(r);
       const latest = one(`SELECT duration_minutes AS d FROM cbt_schedule_subjects WHERE class_code = ? AND subject_id = ? AND mode = 'Computer Based'
                           ORDER BY id DESC LIMIT 1`, r.classCode, r.subjectId);
       return { id: `${r.classCode}-${r.subjectId}`, ...r, ...stats, durationMinutes: latest?.d || null, mine: true };
@@ -355,7 +361,7 @@ function createCbtTrial(deps) {
       if (m === 'POST' && startMatch) {
         const paper = tryPaper(user, decodeURIComponent(startMatch[1]));
         if (!paper) return sendJson(res, 404, { error: 'You can only try questions for your own classes and subjects' }), true;
-        const questions = paperQuestions(paper.classCode, paper.subjectId);
+        const questions = paperQuestions(paper);
         if (startMatch[2] === 'start') return sendJson(res, 200, { attemptId: 0, questions: forPupil(questions), answers: [] }), true;
         const body = await readJson(req);
         const picked = new Map((Array.isArray(body.answers) ? body.answers : []).map(([q, o]) => [Number(q), o === null ? null : Number(o)]));
@@ -382,7 +388,7 @@ function createCbtTrial(deps) {
           const last = one('SELECT score, total_marks AS totalMarks FROM trial_attempts WHERE user_id = ? AND paper_id = ? AND submitted_at IS NOT NULL ORDER BY id DESC LIMIT 1', user.id, paper.id);
           const open = openAttempt(user.id, paper.id);
           return {
-            ...paper, ...paperStats(paper.classCode, paper.subjectId), status: 'live', mine: (user.trial_scope || 'none') !== 'all',
+            ...paper, ...paperStats({ scheduleSubjectId: paper.id }), status: 'live', mine: (user.trial_scope || 'none') !== 'all',
             attemptStatus: open && Date.now() < deadlineOf(open, paper) ? 'in_progress' : 'not_started',
             lastScore: last ? last.score : null, lastTotal: last ? last.totalMarks : null, instructions: [],
           };
@@ -407,7 +413,7 @@ function createCbtTrial(deps) {
         const answers = Object.entries(answersOf(attempt)).map(([questionId, selectedOption]) => ({ questionId: Number(questionId), selectedOption }));
         return sendJson(res, 200, {
           attemptId: attempt.id, startedAt: attempt.started_at, durationMinutes: paper.durationMinutes,
-          deadline: new Date(deadlineOf(attempt, paper)).toISOString(), serverTime: new Date().toISOString(), questions: forPupil(paperQuestions(paper.classCode, paper.subjectId)), answers,
+          deadline: new Date(deadlineOf(attempt, paper)).toISOString(), serverTime: new Date().toISOString(), questions: forPupil(paperQuestions({ scheduleSubjectId: paper.id })), answers,
         }), true;
       }
       if (!attempt) return sendJson(res, 409, { error: 'This trial paper has already been handed in' }), true;
@@ -421,7 +427,7 @@ function createCbtTrial(deps) {
         run('UPDATE trial_attempts SET answers = ? WHERE id = ?', JSON.stringify(answers), attempt.id);
         return sendJson(res, 200, { ok: true }), true;
       }
-      const result = review(paperQuestions(paper.classCode, paper.subjectId), new Map(Object.entries(answersOf(attempt)).map(([q, o]) => [Number(q), o])));
+      const result = review(paperQuestions({ scheduleSubjectId: paper.id }), new Map(Object.entries(answersOf(attempt)).map(([q, o]) => [Number(q), o])));
       run('UPDATE trial_attempts SET submitted_at = ?, score = ?, total_marks = ? WHERE id = ?', new Date().toISOString(), result.score, result.totalMarks, attempt.id);
       return sendJson(res, 200, { ok: true, score: result.score, totalMarks: result.totalMarks, review: result.items }), true;
     }
@@ -436,7 +442,7 @@ function createCbtTrial(deps) {
       const papers = all(`SELECT ss.id, c.label AS classLabel, s.name AS subjectName, sc.title AS scheduleTitle, ss.class_code AS classCode, ss.subject_id AS subjectId
                           FROM cbt_schedule_subjects ss JOIN classes c ON c.code = ss.class_code JOIN subjects s ON s.id = ss.subject_id
                           LEFT JOIN cbt_schedules sc ON sc.id = ss.schedule_id ORDER BY c.rowid, s.name`)
-        .map(r => ({ ...r, questions: paperStats(r.classCode, r.subjectId).questionCount, trial: ids.has(r.id) }));
+        .map(r => ({ ...r, questions: paperStats({ scheduleSubjectId: r.id }).questionCount, trial: ids.has(r.id) }));
       const seen = new Map(connectionList().filter(c => c.user).map(c => [c.user.id, c]));
       const testers = all(`SELECT u.id, u.username, u.name, u.trial_teacher_id, u.trial_scope, u.trial_access, t.name AS teacherName FROM users u
                            LEFT JOIN users t ON t.id = u.trial_teacher_id WHERE u.trial = 1 ORDER BY CAST(u.username AS INTEGER)`)

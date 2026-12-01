@@ -27,7 +27,7 @@ const PUSH_BATCH = 100;
 module.exports = function createExamSync(ctx) {
   const {
     db, one, all, run, ensureColumn, cleanText, readJson, sendJson, requireUser, valueFromMeta, setMeta,
-    adminLevel, schoolInfoFromMeta, ROOT, DATA_DIR, UPLOAD_DIR, EXAM_MODE, cbtOffline,
+    adminLevel, schoolInfoFromMeta, ROOT, DATA_DIR, UPLOAD_DIR, EXAM_MODE, cbtOffline, paperQuestionSql,
   } = ctx;
   const nowIso = () => new Date().toISOString();
   const sha = v => crypto.createHash('sha256').update(String(v)).digest('hex');
@@ -142,9 +142,12 @@ module.exports = function createExamSync(ctx) {
       tables.cbt_schedules = all('SELECT * FROM cbt_schedules WHERE archived = 0');
       const scheduleIds = new Set(tables.cbt_schedules.map(s => s.id));
       tables.cbt_schedule_subjects = all("SELECT * FROM cbt_schedule_subjects WHERE mode = 'Computer Based'").filter(p => scheduleIds.has(p.schedule_id));
-      const pairs = new Set(tables.cbt_schedule_subjects.map(p => `${p.class_code}|${p.subject_id}`));
-      tables.cbt_questions = all("SELECT * FROM cbt_questions WHERE question_type = 'Multiple Choice Question' AND vetted = 1 AND archived = 0")
-        .filter(q => pairs.has(`${q.class_code}|${q.subject_id}`));
+      // only the questions in these papers' banks (their session, term and exam)
+      const paperIds = new Set(tables.cbt_schedule_subjects.map(p => p.id));
+      const seen = new Set();
+      tables.cbt_questions = all(`SELECT q.*, ss.id AS _paper FROM cbt_questions q JOIN cbt_schedule_subjects ss ON ${paperQuestionSql()} ORDER BY q.id`)
+        .filter(q => paperIds.has(q._paper) && !seen.has(q.id) && seen.add(q.id))
+        .map(({ _paper, ...q }) => q);
     }
     const photos = [];
     if (want.has('images')) {
@@ -611,7 +614,7 @@ module.exports = function createExamSync(ctx) {
     return all(`SELECT sc.id, sc.title, sc.session_label AS session, sc.term_label AS term,
                        ss.id AS paperId, ss.status, ss.mode, ss.class_code AS classCode, ss.class_arm_id AS armId, ss.exam_date AS examDate, ss.exam_time AS examTime, ss.duration_minutes AS durationMinutes,
                        c.label AS classLabel, ca.name AS armName, sub.name AS subject,
-                       (SELECT COUNT(*) FROM cbt_questions q WHERE q.class_code = ss.class_code AND q.subject_id = ss.subject_id AND q.question_type = 'Multiple Choice Question' AND q.vetted = 1 AND q.archived = 0) AS questions
+                       (SELECT COUNT(*) FROM cbt_questions q WHERE ${paperQuestionSql()}) AS questions
                 FROM cbt_schedules sc JOIN cbt_schedule_subjects ss ON ss.schedule_id = sc.id
                 JOIN classes c ON c.code = ss.class_code JOIN subjects sub ON sub.id = ss.subject_id LEFT JOIN class_arms ca ON ca.id = ss.class_arm_id
                 ORDER BY sc.id DESC, ss.exam_date, ss.exam_time, c.label, sub.name`);

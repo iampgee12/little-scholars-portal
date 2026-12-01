@@ -5049,15 +5049,18 @@ body .user-pill.pill-active { border-color:#2563eb; box-shadow:inset 0 0 0 1px #
         </div>
       </div>
       <div class="tab-panel" id="tab-questionBank">
-        <div class="page-header"><h2>Question Bank</h2><p>Build and manage CBT questions by class and subject.</p></div>
+        <div class="page-header"><h2>Question Bank</h2><p>Every term has a mid-term bank and a final exam bank for each class and subject. Questions stay in their bank, so you can pull old ones into a new exam.</p></div>
         <div class="card">
           <div class="card-head"><span class="card-title">Select Question Bank</span></div>
           <div class="card-body">
-            <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:16px;align-items:end;">
+            <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:16px;align-items:end;">
               <div><label class="field-label">Class *</label><select class="ctrl-select" id="qb-class"><option value="">Select Class</option></select></div>
               <div><label class="field-label">Subject *</label><select class="ctrl-select" id="qb-subject"><option value="">Select Subject</option></select></div>
-              <div style="display:flex;gap:8px;flex-wrap:wrap;"><button class="post-btn" onclick="qbGoToBank()">Go to Question Bank</button><button class="post-btn" onclick="window.open('/cbt?try=1', '_blank')" title="Go through any class's questions exactly as pupils will, then see any answer marked wrongly. Nothing is saved.">Try as a pupil</button></div>
+              <div><label class="field-label">Session</label><select class="ctrl-select" id="qb-session" onchange="qbBankFilterChanged('qb')"><option value="">All Sessions</option></select></div>
+              <div><label class="field-label">Term</label><select class="ctrl-select" id="qb-term" onchange="qbBankFilterChanged()"><option value="">All Terms</option></select></div>
+              <div><label class="field-label">Exam</label><select class="ctrl-select" id="qb-exam" onchange="qbBankFilterChanged()"><option value="">Mid-Term and Final</option></select></div>
             </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:16px;"><button class="post-btn" onclick="qbGoToBank()">Go to Question Bank</button><button class="post-btn" onclick="window.open('/cbt?try=1', '_blank')" title="Go through any class's questions exactly as pupils will, then see any answer marked wrongly. Nothing is saved.">Try as a pupil</button></div>
           </div>
         </div>
         <div class="card" id="qb-bank-card" style="display:none;">
@@ -5074,6 +5077,7 @@ body .user-pill.pill-active { border-color:#2563eb; box-shadow:inset 0 0 0 1px #
                 <select class="ctrl-select" id="qb-bulk-action" style="width:auto;">
                   <option value="">Action on selected</option>
                   <option value="archive">Archive</option>
+                  <option value="copy">Copy to another bank (pull)</option>
                   <option value="unarchive">Unarchive</option>
                   <option value="delete">Delete</option>
                   <option value="print">Print as Question Paper</option>
@@ -5101,8 +5105,8 @@ body .user-pill.pill-active { border-color:#2563eb; box-shadow:inset 0 0 0 1px #
             </div>
             <div style="overflow-x:auto;">
               <table class="data-table">
-                <thead><tr><th style="width:30px;"><input type="checkbox" id="qb-select-all" onchange="qbToggleAll(this)"></th><th>Question / Question Group</th><th>Type</th><th>Options</th><th>Vetted</th><th>Taken Before in Any Exam?</th><th>Added</th><th>Action</th></tr></thead>
-                <tbody id="qb-tbody"><tr><td colspan="8" style="padding:20px;text-align:center;color:var(--text-3)">Select a class and subject, then click "Go to Question Bank".</td></tr></tbody>
+                <thead><tr><th style="width:30px;"><input type="checkbox" id="qb-select-all" onchange="qbToggleAll(this)"></th><th>Question / Question Group</th><th>Bank</th><th>Type</th><th>Options</th><th>Vetted</th><th>Taken Before in Any Exam?</th><th>Added</th><th>Action</th></tr></thead>
+                <tbody id="qb-tbody"><tr><td colspan="9" style="padding:20px;text-align:center;color:var(--text-3)">Select a class and subject, then click "Go to Question Bank".</td></tr></tbody>
               </table>
             </div>
             <div id="qb-pagination" style="display:flex;justify-content:space-between;align-items:center;margin-top:10px;font-size:12px;color:var(--text-2);"></div>
@@ -5113,6 +5117,12 @@ body .user-pill.pill-active { border-color:#2563eb; box-shadow:inset 0 0 0 1px #
             <div class="card-head"><span class="card-title" id="qbn-modal-title">Add New Question</span><button class="btn-outline btn-close" style="padding:4px 10px;font-size:11px;" onclick="qbCloseNewQuestion()">Close</button></div>
             <div class="card-body">
               <input type="hidden" id="qbn-id">
+              <label class="field-label">Question bank *</label>
+              <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin-bottom:12px;">
+                <select class="ctrl-select" id="qbn-session" style="width:100%;" onchange="qbBankFilterChanged('qbn')" title="Session"></select>
+                <select class="ctrl-select" id="qbn-term" style="width:100%;" title="Term"></select>
+                <select class="ctrl-select" id="qbn-exam" style="width:100%;" title="Exam"></select>
+              </div>
               <label class="field-label">Question Type</label>
               <select class="ctrl-select" id="qbn-type" style="width:100%;" onchange="qbToggleOptionsUI()">
                 <option value="Multiple Choice Question">Multiple Choice Question</option>
@@ -5139,6 +5149,20 @@ body .user-pill.pill-active { border-color:#2563eb; box-shadow:inset 0 0 0 1px #
               <label class="field-label" style="margin-top:12px;">Answer Explanation (Optional)</label>
               <textarea class="field-input" id="qbn-explanation" rows="2" style="width:100%;resize:vertical;"></textarea>
               <button class="post-btn" style="margin-top:16px;width:100%;" onclick="qbSubmitQuestion()" id="qbn-save-btn">Save Question</button>
+            </div>
+          </div>
+        </div>
+        <div id="qb-copy-modal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:999;align-items:center;justify-content:center;">
+          <div class="card" style="width:460px;max-width:92vw;">
+            <div class="card-head"><span class="card-title">Copy to another bank</span><button class="btn-outline btn-close" style="padding:4px 10px;font-size:11px;" onclick="qbCloseCopy()">Close</button></div>
+            <div class="card-body">
+              <p id="qbc-note" style="font-size:12px;color:var(--text-2);margin:0 0 12px;"></p>
+              <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;">
+                <div><label class="field-label">Session</label><select class="ctrl-select" id="qbc-session" style="width:100%;" onchange="qbBankFilterChanged('qbc')"></select></div>
+                <div><label class="field-label">Term</label><select class="ctrl-select" id="qbc-term" style="width:100%;"></select></div>
+                <div><label class="field-label">Exam</label><select class="ctrl-select" id="qbc-exam" style="width:100%;"></select></div>
+              </div>
+              <button class="post-btn" style="margin-top:16px;width:100%;" onclick="qbSubmitCopy()" id="qbc-save-btn">Copy Questions</button>
             </div>
           </div>
         </div>
@@ -5242,11 +5266,11 @@ body .user-pill.pill-active { border-color:#2563eb; box-shadow:inset 0 0 0 1px #
               <label class="field-label">Title *</label>
               <input type="text" class="field-input" id="csn-title" style="width:100%;" placeholder="e.g. Third Term Examination, 2025/2026 Session">
               <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:12px;">
-                <div><label class="field-label">Session *</label><input type="text" class="field-input" id="csn-session" style="width:100%;" placeholder="2025-2026"></div>
-                <div><label class="field-label">Term *</label><input type="text" class="field-input" id="csn-term" style="width:100%;" placeholder="THIRD TERM"></div>
+                <div><label class="field-label">Session *</label><select class="ctrl-select" id="csn-session" style="width:100%;" onchange="csFillTermPicker()"></select></div>
+                <div><label class="field-label">Term *</label><select class="ctrl-select" id="csn-term" style="width:100%;"></select></div>
               </div>
               <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:12px;">
-                <div><label class="field-label">For Exam</label><select class="ctrl-select" id="csn-for-exam" style="width:100%;"><option value="">All</option></select></div>
+                <div><label class="field-label" title="Pupils get only the questions in this term's bank for this exam">For Exam (question bank)</label><select class="ctrl-select" id="csn-for-exam" style="width:100%;"><option value="">All</option></select></div>
                 <div><label class="field-label">Start Date *</label><input type="date" class="field-input" id="csn-start-date" style="width:100%;"></div>
               </div>
               <label class="field-label" style="margin-top:12px;">Classes *</label>
