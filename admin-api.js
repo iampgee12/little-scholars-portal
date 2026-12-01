@@ -2080,6 +2080,10 @@ function sfSyncType() {
   modal.querySelectorAll('.sf-teacher-only').forEach(el => { el.style.display = sfType === 'teacher' ? '' : 'none'; });
   const editingRecordOnly = state.editingStaffId && (state.setup.staff || []).find(s => s.id === state.editingStaffId)?.canSignIn === false;
   document.getElementById('sf-password-label').innerHTML = state.editingStaffId && !editingRecordOnly ? 'Password' : 'Password <span class="sf-req" aria-hidden="true">*</span>';
+  // Reset Password lives here, under the password, only when editing someone else who signs in
+  const editing = state.editingStaffId && (state.setup.staff || []).find(s => s.id === state.editingStaffId);
+  document.getElementById('sf-reset-wrap').style.display = editing && editing.id !== state.user?.id
+    && editing.role !== 'staff' && canManageAccount(editing) ? '' : 'none';
   const email = document.getElementById('sf-email');
   if (state.editingStaffId) delete email.dataset.required; else email.dataset.required = 'Email';
   document.getElementById('sf-email-label').innerHTML = state.editingStaffId ? 'Email' : 'Email <span class="sf-req" aria-hidden="true">*</span>';
@@ -2348,8 +2352,6 @@ function openStaffProfile(id) {
   }
   const editButton = document.getElementById('staff-edit-details');
   if (editButton) editButton.style.display = self || canManageAccount(staff) ? '' : 'none';
-  const resetButton = document.getElementById('staff-reset-password');
-  if (resetButton) resetButton.style.display = !self && staff.role !== 'staff' && canManageAccount(staff) ? '' : 'none';
   const superButton = document.getElementById('staff-super-toggle');
   if (superButton) {
     superButton.style.display = state.user?.adminLevel === 'owner' && isAdminAccount(staff) && staff.adminLevel !== 'owner' ? '' : 'none';
@@ -3171,6 +3173,7 @@ const CLASS_SUBJECT_PAIRS = {
   'gb-class': ['gb-subject', 'All Subjects'],
   'sched-exam-class': ['sched-exam-subject', '— Select Subject —'],
   'qb-class': ['qb-subject', 'Select Subject'],
+  'qbp-class': ['qbp-subject', 'Select Subject'],
 };
 document.addEventListener('change', e => {
   const pair = CLASS_SUBJECT_PAIRS[e.target?.id];
@@ -4354,7 +4357,7 @@ let qbQuestions = [];
 let qbBanks = { terms: [], examTypes: ['Mid-Term Exam', 'Final Exam'], current: null };
 
 // Fills one set of Session / Term / Exam pickers (ids prefix-session, prefix-term,
-// prefix-exam). withAll adds "All" choices, for filtering the list.
+// prefix-exam). withAll adds "All Sessions" / "All Terms", for filtering a list.
 function qbFillBankPickers(prefix, value = {}, withAll = false) {
   const sessions = [...new Set(qbBanks.terms.map(t => t.sessionLabel))];
   if (value.sessionLabel && !sessions.includes(value.sessionLabel)) sessions.unshift(value.sessionLabel);
@@ -4364,9 +4367,9 @@ function qbFillBankPickers(prefix, value = {}, withAll = false) {
   sessSel.value = value.sessionLabel ?? (withAll ? '' : sessions[0] || '');
   qbFillTermPicker(prefix, value.termLabel, withAll);
   const examSel = document.getElementById(`${prefix}-exam`);
-  examSel.innerHTML = (withAll ? '<option value="">Mid-Term and Final</option>' : '') +
-    qbBanks.examTypes.map(t => `<option value="${escapeHtml(t)}">${escapeHtml(t)}</option>`).join('');
-  examSel.value = value.examType ?? (withAll ? '' : qbBanks.examTypes[0]);
+  // always one exam: Mid-Term Exam or Final Exam (never both together)
+  examSel.innerHTML = qbBanks.examTypes.map(t => `<option value="${escapeHtml(t)}">${escapeHtml(t)}</option>`).join('');
+  examSel.value = value.examType && qbBanks.examTypes.includes(value.examType) ? value.examType : qbBanks.examTypes[0];
 }
 function qbFillTermPicker(prefix, termLabel, withAll) {
   const session = document.getElementById(`${prefix}-session`).value;
@@ -4388,7 +4391,7 @@ const qbBankText = b => [b.sessionLabel, b.termLabel, b.examType].filter(Boolean
 // a Session picker changed (prefix given): its Term list follows. The list's own filters reload it.
 function qbBankFilterChanged(prefix) {
   if (prefix) qbFillTermPicker(prefix, document.getElementById(`${prefix}-term`).value, prefix === 'qb' || prefix === 'qbpf');
-  if ((!prefix || prefix === 'qb') && document.getElementById('qb-bank-card').style.display !== 'none') qbGoToBank();
+  if (!prefix || prefix === 'qb') qbGoToBank();
 }
 
 async function qbInit() {
@@ -4398,10 +4401,10 @@ async function qbInit() {
   if (classSel) classSel.innerHTML = '<option value="">Select Class</option>' +
     (state.setup.classes || []).map(c => `<option value="${c.code}">${escapeHtml(c.label)}</option>`).join('');
   if (subjSel) fillSubjectsForClass('qb-subject', classSel?.value || '', 'Select Subject');
-  document.getElementById('qb-bank-card').style.display = 'none';
   try { qbBanks = await apiFetch('/api/cbt/question-banks'); } catch (err) { showToast(err.message); }
-  // opens on this term's banks (mid-term and final); choose "All" to see every term
-  qbFillBankPickers('qb', { sessionLabel: qbBanks.current?.sessionLabel || '', termLabel: qbBanks.current?.termLabel || '', examType: '' }, true);
+  // opens on this term's mid-term bank; "All Sessions" / "All Terms" widen it
+  qbFillBankPickers('qb', { sessionLabel: qbBanks.current?.sessionLabel || '', termLabel: qbBanks.current?.termLabel || '', examType: 'Mid-Term Exam' }, true);
+  qbGoToBank();
 }
 
 async function qbGoToBank() {
@@ -4409,15 +4412,20 @@ async function qbGoToBank() {
   const subjSel = document.getElementById('qb-subject');
   const classCode = classSel.value;
   const subjectId = subjSel.value;
-  if (!classCode || !subjectId) { showToast('Select a class and subject first'); return; }
-  const card = document.getElementById('qb-bank-card');
-  card.style.display = 'block';
+  const tbody = document.getElementById('qb-tbody');
+  if (!classCode || !subjectId) {
+    // nothing chosen yet: a friendly hint instead of an empty table
+    qbQuestions = [];
+    document.getElementById('qb-bank-title').textContent = 'QUESTION BANK';
+    tbody.innerHTML = '<tr><td colspan="9" style="padding:28px;text-align:center;color:var(--text-3)">Pick a class and subject above to see its questions.</td></tr>';
+    document.getElementById('qb-pagination').innerHTML = '';
+    return;
+  }
   const classLabel = classSel.selectedOptions[0]?.textContent || classCode;
   const subjectName = subjSel.selectedOptions[0]?.textContent || '';
   const bank = qbPickedBank('qb');
   document.getElementById('qb-bank-title').textContent =
     `QUESTION BANK : ${subjectName.toUpperCase()} | ${classLabel.toUpperCase()} | ${(qbBankText(bank) || 'ALL SESSIONS, TERMS AND EXAMS').toUpperCase()}`;
-  const tbody = document.getElementById('qb-tbody');
   tbody.innerHTML = '<tr><td colspan="9" style="padding:20px;text-align:center;color:var(--text-3)">Loading…</td></tr>';
   try {
     const params = new URLSearchParams({ classCode, subjectId, ...bank });
@@ -4561,13 +4569,15 @@ function qbOpenNewQuestion() {
 // ── Pull Questions: pick questions from any bank of this class and subject, copy them into another ──
 let qbPullQuestions = [];
 function qbOpenPull() {
-  const classSel = document.getElementById('qb-class');
-  const subjSel = document.getElementById('qb-subject');
-  if (!classSel.value || !subjSel.value) { showToast('Select a class and subject first'); return; }
-  document.getElementById('qbp-title').textContent =
-    `Pull Questions — ${subjSel.selectedOptions[0]?.textContent || ''} | ${classSel.selectedOptions[0]?.textContent || ''}`;
-  // from: every bank, until narrowed down
-  qbFillBankPickers('qbpf', { sessionLabel: '', termLabel: '', examType: '' }, true);
+  // class and subject are chosen in the window; the ones on the page (if any) come pre-filled
+  const classSel = document.getElementById('qbp-class');
+  classSel.innerHTML = '<option value="">Select Class</option>' +
+    (state.setup.classes || []).filter(c => !c.archived).map(c => `<option value="${c.code}">${escapeHtml(c.label)}</option>`).join('');
+  classSel.value = document.getElementById('qb-class').value;
+  fillSubjectsForClass('qbp-subject', classSel.value, 'Select Subject');
+  document.getElementById('qbp-subject').value = document.getElementById('qb-subject').value;
+  // from: this term's mid-term bank to start with
+  qbFillBankPickers('qbpf', { sessionLabel: qbBanks.current?.sessionLabel || '', termLabel: qbBanks.current?.termLabel || '', examType: 'Mid-Term Exam' }, true);
   // into: the bank being looked at; otherwise this term's final exam
   const viewing = qbPickedBank('qb');
   qbFillBankPickers('qbpt', {
@@ -4583,12 +4593,15 @@ async function qbPullLoad() {
   const list = document.getElementById('qbp-list');
   document.getElementById('qbp-all').checked = false;
   list.innerHTML = '<div style="padding:16px;text-align:center;color:var(--text-3);font-size:12px;">Loading…</div>';
+  const classCode = document.getElementById('qbp-class').value;
+  const subjectId = document.getElementById('qbp-subject').value;
+  if (!classCode || !subjectId) {
+    qbPullQuestions = [];
+    list.innerHTML = '<div style="padding:16px;text-align:center;color:var(--text-3);font-size:12px;">Pick a class and subject at the top to see their questions.</div>';
+    return;
+  }
   try {
-    const params = new URLSearchParams({
-      classCode: document.getElementById('qb-class').value,
-      subjectId: document.getElementById('qb-subject').value,
-      ...qbPickedBank('qbpf'),
-    });
+    const params = new URLSearchParams({ classCode, subjectId, ...qbPickedBank('qbpf') });
     const data = await apiFetch(`/api/admin/cbt/questions?${params}`);
     qbPullQuestions = (data.questions || []).filter(q => !q.archived);
     list.innerHTML = qbPullQuestions.length ? qbPullQuestions.map(q => `
@@ -4617,7 +4630,7 @@ async function qbSubmitPull() {
     showToast(`${data.copied} question${data.copied === 1 ? '' : 's'} pulled into ${qbBankText(bank)}` +
       (data.skipped ? ` (${data.skipped} already there)` : ''));
     qbClosePull();
-    if (document.getElementById('qb-bank-card').style.display !== 'none') qbGoToBank();
+    qbGoToBank();
   } catch (err) {
     showToast(err.message);
   } finally {
@@ -4818,7 +4831,7 @@ async function csInit() {
   if (csForExam) csForExam.innerHTML = '<option value="">All</option>' +
     (state.setup.examTypes || []).map(t => `<option value="${escapeHtml(t)}">${escapeHtml(t)}</option>`).join('');
   const csnForExam = document.getElementById('csn-for-exam');
-  if (csnForExam) csnForExam.innerHTML = '<option value="">Mid-Term and Final</option>' +
+  if (csnForExam) csnForExam.innerHTML = '<option value="">Select exam</option>' +
     (state.setup.examTypes || []).map(t => `<option value="${escapeHtml(t)}">${escapeHtml(t)}</option>`).join('');
   const classesWrap = document.getElementById('csn-classes');
   if (classesWrap) classesWrap.innerHTML = (state.setup.classes || []).filter(c => !c.archived).map(c => `
@@ -4913,8 +4926,8 @@ async function csSubmitNew() {
   const forExam = document.getElementById('csn-for-exam').value;
   const startDate = document.getElementById('csn-start-date').value;
   const classCodes = [...document.querySelectorAll('.csn-class-check:checked')].map(cb => cb.value);
-  if (!title || !sessionLabel || !termLabel || !startDate || !classCodes.length) {
-    showToast('Title, session, term, start date, and at least one class are required');
+  if (!title || !sessionLabel || !termLabel || !forExam || !startDate || !classCodes.length) {
+    showToast('Title, session, term, exam (Mid-Term or Final), start date, and at least one class are required');
     return;
   }
   try {

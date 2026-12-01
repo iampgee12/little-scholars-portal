@@ -7528,6 +7528,8 @@ async function handleApi(req, res, url) {
     if (!title || !sessionLabel || !termLabel || !startDate || !classCodes.length) {
       return sendJson(res, 400, { error: 'Title, session, term, start date, and at least one class are required' });
     }
+    // each schedule uses one question bank: the term's Mid-Term Exam or its Final Exam
+    if (!EXAM_TYPES.includes(forExam)) return sendJson(res, 400, { error: 'Choose the exam: Mid-Term Exam or Final Exam' });
     for (const code of classCodes) {
       if (!one('SELECT code FROM classes WHERE code = ?', code)) {
         return sendJson(res, 400, { error: `Class ${code} does not exist` });
