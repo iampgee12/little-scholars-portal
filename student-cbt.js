@@ -711,7 +711,7 @@ function showReport(data) {
   const letter = i => String.fromCharCode(65 + i);
   const card = i => `<div class="cbt-rq ${i.status === 'mismatch' ? 'bad' : i.warnings.length ? 'warn' : ''}">
       <div class="cbt-rq-head"><strong>Question ${i.number}</strong>
-        <span class="cbt-badge ${i.status === 'match' ? 'cbt-badge-live' : i.status === 'mismatch' ? 'cbt-badge-bad' : 'cbt-badge-closed'}">${i.status === 'match' ? 'Matches the marked answer' : i.status === 'mismatch' ? 'Different from the marked answer' : 'Not answered'}</span></div>
+        <span class="cbt-badge ${i.status === 'match' ? 'cbt-badge-live' : i.status === 'mismatch' ? 'cbt-badge-bad' : 'cbt-badge-closed'}">${i.status === 'match' ? 'Correct' : i.status === 'mismatch' ? 'Wrong' : 'Not answered'}</span></div>
       <div class="cbt-rq-text">${escapeHtml(i.questionText)}</div>
       <ul class="cbt-rq-options">${i.options.map((o, j) => `<li class="${i.correct.includes(j) ? 'correct' : ''} ${i.picked === j ? 'picked' : ''}">
         <span class="cbt-option-letter">${letter(j)}</span><span class="cbt-rq-opt">${escapeHtml(o) || '<em>(empty)</em>'}</span>
@@ -728,8 +728,8 @@ function showReport(data) {
       <h2>Check your questions: ${escapeHtml(currentExam.subjectName)}</h2>
       ${fixHint}
       <div class="cbt-review-stats" style="grid-template-columns:repeat(4,1fr);">
-        <div class="cbt-review-stat answered"><strong>${count('match')}</strong>Match</div>
-        <div class="cbt-review-stat unanswered"><strong>${count('mismatch')}</strong>Different</div>
+        <div class="cbt-review-stat answered"><strong>${count('match')}</strong>Correct</div>
+        <div class="cbt-review-stat unanswered"><strong>${count('mismatch')}</strong>Wrong</div>
         <div class="cbt-review-stat"><strong>${count('skipped')}</strong>Not answered</div>
         <div class="cbt-review-stat flagged"><strong>${items.filter(i => i.warnings.length).length}</strong>With warnings</div>
       </div>
