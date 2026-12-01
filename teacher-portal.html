@@ -953,6 +953,7 @@ body .user-pill.pill-active { border-color:#2563eb; box-shadow:inset 0 0 0 1px #
             </div>
             <button class="post-btn" onclick="cbtqOpenModal()">&#xff0b; Add a Question</button>
             <button class="act-btn btn-exp cbtq-bulk-btn" onclick="cbtqOpenBulk()">Add Many Questions</button>
+            <button class="act-btn btn-exp" onclick="cbtqOpenPull()" title="Copy questions from one bank (for example First Term Mid-Term) into another (for example Third Term Final Exam)">Pull Questions</button>
             <a href="/cbt?try=1" target="_blank" rel="noopener" style="font-size:12px;color:var(--blue);text-decoration:none;align-self:center;" title="Go through your questions exactly as pupils will, then see any answer marked wrongly. Nothing is saved.">Try as a pupil &rarr;</a>
           </div>
           <div class="card-body cbtq-toolbar" style="padding-top:0;">
@@ -963,7 +964,7 @@ body .user-pill.pill-active { border-color:#2563eb; box-shadow:inset 0 0 0 1px #
           </div>
         </div>
         <div class="card">
-          <div class="card-head"><span class="card-title">Questions</span><span style="display:flex;gap:10px;align-items:center;"><span class="cbtq-summary" id="cbtq-summary"></span><button class="act-btn btn-exp" onclick="cbtqOpenCopy()" title="Tick questions below, then copy them into another bank (for example, this term's final exam)">Copy ticked to another bank</button></span></div>
+          <div class="card-head"><span class="card-title">Questions</span><span class="cbtq-summary" id="cbtq-summary"></span></div>
           <div class="card-body" style="padding:0;">
             <div id="cbtq-list" style="padding:20px;color:var(--text-3);font-size:13px;">Choose a class/subject above.</div>
           </div>
@@ -1041,21 +1042,32 @@ Marks: 2</pre>
         </div>
       </div>
 
-      <!-- Copy ticked questions into another bank -->
-      <div id="cbtq-copy" class="cbtq-overlay" style="display:none;" onclick="if(event.target===this)cbtqCloseCopy()">
-        <div class="card cbtq-dialog">
-          <div class="card-head"><span class="card-title">Copy to another bank</span><button class="cog-modal-close" onclick="cbtqCloseCopy()">&#x2715;</button></div>
-          <div class="card-body">
-            <p class="cbtq-hint" id="cbtq-c-note" style="margin:0 0 12px;"></p>
+      <!-- Pull Questions: the same window as on the admin Question Bank page -->
+      <div id="cbtq-pull" class="cbtq-overlay" style="display:none;" onclick="if(event.target===this)cbtqClosePull()">
+        <div class="card cbtq-dialog cbtq-dialog-wide" style="max-height:92vh;display:flex;flex-direction:column;">
+          <div class="card-head"><span class="card-title">Pull Questions</span><button class="cog-modal-close" onclick="cbtqClosePull()">&#x2715;</button></div>
+          <div class="card-body" style="overflow:auto;">
+            <label class="field-label">Class and subject</label>
+            <select class="ctrl-select" id="cbtqp-context" style="width:100%;margin-bottom:16px;" onchange="cbtqPullLoad()"></select>
+            <div style="font-weight:700;font-size:13px;margin-bottom:6px;">1. Pull from</div>
             <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;">
-              <div><label class="field-label">Session</label><select class="ctrl-select" id="cbtq-c-session" onchange="cbtqBankPickerChanged('cbtq-c')"></select></div>
-              <div><label class="field-label">Term</label><select class="ctrl-select" id="cbtq-c-term"></select></div>
-              <div><label class="field-label">Exam</label><select class="ctrl-select" id="cbtq-c-exam"></select></div>
+              <div><label class="field-label">Session</label><select class="ctrl-select" id="cbtq-pf-session" onchange="cbtqBankPickerChanged('cbtq-pf')"></select></div>
+              <div><label class="field-label">Term</label><select class="ctrl-select" id="cbtq-pf-term" onchange="cbtqPullLoad()"></select></div>
+              <div><label class="field-label">Exam</label><select class="ctrl-select" id="cbtq-pf-exam" onchange="cbtqPullLoad()"></select></div>
             </div>
-            <div class="cbtq-actions" style="margin-top:16px;">
-              <button class="act-btn btn-exp" onclick="cbtqCloseCopy()">Cancel</button>
-              <button class="post-btn cbtq-primary" id="cbtq-c-save" onclick="cbtqSubmitCopy()">Copy Questions</button>
+            <div style="font-weight:700;font-size:13px;margin:16px 0 6px;display:flex;justify-content:space-between;align-items:center;gap:8px;">
+              <span>2. Tick the questions to pull</span>
+              <label style="font-weight:400;font-size:12px;display:flex;align-items:center;gap:6px;"><input type="checkbox" id="cbtqp-all" onchange="cbtqPullToggleAll(this)"> Tick all</label>
             </div>
+            <div id="cbtqp-list" style="border:1px solid var(--border);border-radius:8px;max-height:280px;overflow:auto;"></div>
+            <div style="font-weight:700;font-size:13px;margin:16px 0 6px;">3. Put them into</div>
+            <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;">
+              <div><label class="field-label">Session</label><select class="ctrl-select" id="cbtq-pt-session" onchange="cbtqBankPickerChanged('cbtq-pt')"></select></div>
+              <div><label class="field-label">Term</label><select class="ctrl-select" id="cbtq-pt-term"></select></div>
+              <div><label class="field-label">Exam</label><select class="ctrl-select" id="cbtq-pt-exam"></select></div>
+            </div>
+            <p class="cbtq-hint" style="margin:10px 0 0;">The questions are copied. They also stay where they are now. Any question already in that bank is skipped.</p>
+            <button class="post-btn cbtq-primary" id="cbtqp-save" style="margin-top:14px;width:100%;" onclick="cbtqSubmitPull()">Pull Questions</button>
           </div>
         </div>
       </div>
