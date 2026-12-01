@@ -4387,7 +4387,7 @@ function qbPickedBank(prefix) {
 const qbBankText = b => [b.sessionLabel, b.termLabel, b.examType].filter(Boolean).join(' · ');
 // a Session picker changed (prefix given): its Term list follows. The list's own filters reload it.
 function qbBankFilterChanged(prefix) {
-  if (prefix) qbFillTermPicker(prefix, document.getElementById(`${prefix}-term`).value, prefix === 'qb');
+  if (prefix) qbFillTermPicker(prefix, document.getElementById(`${prefix}-term`).value, prefix === 'qb' || prefix === 'qbpf');
   if ((!prefix || prefix === 'qb') && document.getElementById('qb-bank-card').style.display !== 'none') qbGoToBank();
 }
 
@@ -4556,6 +4556,73 @@ function qbOpenNewQuestion() {
   qbToggleOptionsUI();
   qbRenderOptionRows();
   document.getElementById('qb-question-modal').style.display = 'flex';
+}
+
+// ── Pull Questions: pick questions from any bank of this class and subject, copy them into another ──
+let qbPullQuestions = [];
+function qbOpenPull() {
+  const classSel = document.getElementById('qb-class');
+  const subjSel = document.getElementById('qb-subject');
+  if (!classSel.value || !subjSel.value) { showToast('Select a class and subject first'); return; }
+  document.getElementById('qbp-title').textContent =
+    `Pull Questions — ${subjSel.selectedOptions[0]?.textContent || ''} | ${classSel.selectedOptions[0]?.textContent || ''}`;
+  // from: every bank, until narrowed down
+  qbFillBankPickers('qbpf', { sessionLabel: '', termLabel: '', examType: '' }, true);
+  // into: the bank being looked at; otherwise this term's final exam
+  const viewing = qbPickedBank('qb');
+  qbFillBankPickers('qbpt', {
+    sessionLabel: viewing.sessionLabel || qbBanks.current?.sessionLabel,
+    termLabel: viewing.termLabel || qbBanks.current?.termLabel,
+    examType: viewing.examType || 'Final Exam',
+  });
+  document.getElementById('qb-pull-modal').style.display = 'flex';
+  qbPullLoad();
+}
+function qbClosePull() { document.getElementById('qb-pull-modal').style.display = 'none'; }
+async function qbPullLoad() {
+  const list = document.getElementById('qbp-list');
+  document.getElementById('qbp-all').checked = false;
+  list.innerHTML = '<div style="padding:16px;text-align:center;color:var(--text-3);font-size:12px;">Loading…</div>';
+  try {
+    const params = new URLSearchParams({
+      classCode: document.getElementById('qb-class').value,
+      subjectId: document.getElementById('qb-subject').value,
+      ...qbPickedBank('qbpf'),
+    });
+    const data = await apiFetch(`/api/admin/cbt/questions?${params}`);
+    qbPullQuestions = (data.questions || []).filter(q => !q.archived);
+    list.innerHTML = qbPullQuestions.length ? qbPullQuestions.map(q => `
+      <label style="display:flex;gap:10px;align-items:flex-start;padding:9px 12px;border-bottom:1px solid var(--border);cursor:pointer;font-size:13px;">
+        <input type="checkbox" class="qbp-check" value="${q.id}" style="margin-top:3px;">
+        <span style="flex:1;">${escapeHtml(q.questionText)}
+          <span style="display:block;font-size:11px;color:var(--text-3);">${escapeHtml(qbBankText(q))} · ${q.marks} mark${Number(q.marks) === 1 ? '' : 's'}</span></span>
+      </label>`).join('')
+      : '<div style="padding:16px;text-align:center;color:var(--text-3);font-size:12px;">No questions in this bank. Choose another session, term or exam above.</div>';
+  } catch (err) {
+    list.innerHTML = `<div style="padding:16px;text-align:center;color:var(--red);font-size:12px;">${escapeHtml(err.message)}</div>`;
+  }
+}
+function qbPullToggleAll(box) {
+  document.querySelectorAll('.qbp-check').forEach(cb => { cb.checked = box.checked; });
+}
+async function qbSubmitPull() {
+  const ids = [...document.querySelectorAll('.qbp-check:checked')].map(cb => Number(cb.value));
+  if (!ids.length) { showToast('Tick at least one question to pull'); return; }
+  const bank = qbPickedBank('qbpt');
+  if (!bank.sessionLabel || !bank.termLabel || !bank.examType) { showToast('Choose where to put them (session, term and exam)'); return; }
+  const btn = document.getElementById('qbp-save-btn');
+  btn.disabled = true;
+  try {
+    const data = await apiFetch('/api/admin/cbt/questions/copy', { method: 'POST', body: JSON.stringify({ ids, ...bank }) });
+    showToast(`${data.copied} question${data.copied === 1 ? '' : 's'} pulled into ${qbBankText(bank)}` +
+      (data.skipped ? ` (${data.skipped} already there)` : ''));
+    qbClosePull();
+    if (document.getElementById('qb-bank-card').style.display !== 'none') qbGoToBank();
+  } catch (err) {
+    showToast(err.message);
+  } finally {
+    btn.disabled = false;
+  }
 }
 
 function qbOpenCopy(ids) {
