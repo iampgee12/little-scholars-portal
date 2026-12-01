@@ -6,6 +6,16 @@ const net = require('node:net');
 const tls = require('node:tls');
 const zlib = require('node:zlib');
 const { DatabaseSync } = require('node:sqlite');
+const { layoutReportSheet, drawLayoutPdf } = require('./report-sheet');
+const createEnrolment = require('./enrol-api');
+const createTermSetup = require('./term-setup');
+const createStudents = require('./students-api');
+const createSecurity = require('./security');
+const { createCbtOffline } = require('./cbt-offline');
+const { createCbtTrial } = require('./cbt-trial');
+const createExamSync = require('./exam-sync');
+const createFinance = require('./finance-core');
+const financeAccess = require('./finance-access');
 
 const ROOT = __dirname;
 
@@ -40,6 +50,10 @@ const DATA_DIR = process.env.DATA_DIR || ROOT;
 const DB_PATH = path.join(DATA_DIR, 'school.sqlite');
 const PORT = Number(process.env.PORT || 3000);
 const IS_PROD = process.env.NODE_ENV === 'production' || !!process.env.RAILWAY_ENVIRONMENT;
+// Offline CBT exam computer (START-EXAM-SERVER.bat sets this): no demo data, no
+// emailed admin codes (there's no internet), and only the exam pages.
+const EXAM_MODE = process.env.EXAM_MODE === '1';
+if (EXAM_MODE) process.env.DISABLE_ADMIN_2FA = 'true';
 const COOKIE_NAME = 'ls_session';
 const EXAM_TYPES = ['Mid-Term Exam', 'Final Exam'];
 const DEFAULT_STUDENT_PASSWORD = '1234';
@@ -71,6 +85,13 @@ const REPORT_DIR = path.join(DATA_DIR, 'published_reports');
 fs.mkdirSync(DATA_DIR, { recursive: true });
 const db = new DatabaseSync(DB_PATH);
 db.exec('PRAGMA foreign_keys = ON');
+// On the exam computer every pupil's answer is its own save. The default journal
+// writes, syncs and deletes a separate file for each one (~9 ms, longer on a slow
+// laptop disk or with antivirus scanning it), and the whole server waits meanwhile,
+// so a full exam hall queued up. WAL appends to one file instead (~0.6 ms) and,
+// with synchronous FULL, still puts every answer safely on disk before replying.
+// (Backups use VACUUM INTO, which reads WAL databases correctly.)
+if (EXAM_MODE) db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL');
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 fs.mkdirSync(REPORT_DIR, { recursive: true });
 
@@ -110,6 +131,22 @@ function verifyPassword(password, stored) {
   try {
     const hashBuffer = Buffer.from(hash, 'hex');
     const candidateBuffer = crypto.scryptSync(String(password), salt, SCRYPT_KEYLEN);
+    if (candidateBuffer.length !== hashBuffer.length) return false;
+    return crypto.timingSafeEqual(candidateBuffer, hashBuffer);
+  } catch {
+    return false;
+  }
+}
+
+// The same check without holding up the server: scrypt takes ~70 ms of CPU, and at
+// sign-in a whole class arrives at once, so it runs on Node's worker threads while
+// other pupils' requests carry on.
+async function verifyPasswordAsync(password, stored) {
+  if (!isHashedPassword(stored)) return false;
+  const [salt, hash] = stored.split(':');
+  try {
+    const hashBuffer = Buffer.from(hash, 'hex');
+    const candidateBuffer = await new Promise((resolve, reject) => crypto.scrypt(String(password), salt, SCRYPT_KEYLEN, (err, key) => (err ? reject(err) : resolve(key))));
     if (candidateBuffer.length !== hashBuffer.length) return false;
     return crypto.timingSafeEqual(candidateBuffer, hashBuffer);
   } catch {
@@ -157,11 +194,33 @@ function cleanText(value) {
   return String(value || '').trim();
 }
 
-// Used by the finance/payroll routes: returns a non-negative finite number,
-// or null when the input isn't a valid non-negative amount.
-function parseMoney(value) {
-  const n = Number(value);
-  return Number.isFinite(n) && n >= 0 ? n : null;
+// Pupils in Year 1–6 (the classes that write CBT) sign in with a short username:
+// a two-digit year-group code, then their number in that group (2201, 2202 …).
+// The code moves up the school with the group, so a pupil keeps one username for
+// good: in 2026/2027 Year 1 is 23 and Year 6 is 18, and in 2027/2028 the new
+// Year 1 is 24. Each pupil gets the next number after the highest in the group.
+// Run at startup and after every change, so pupils added or promoted in any way
+// get theirs. Not on the exam computer: it copies usernames from the portal.
+function assignStudentUsernames() {
+  if (EXAM_MODE) return 0;
+  const missing = all(
+    `SELECT u.id, st.class_code AS classCode FROM users u JOIN students st ON st.id = u.id
+     WHERE u.role = 'student' AND u.username IS NULL AND st.class_code GLOB 'Y[1-6]'
+       AND COALESCE(st.archived, 0) = 0 AND (st.status IS NULL OR st.status = 'active')
+     ORDER BY st.class_code, st.name COLLATE NOCASE`
+  );
+  if (!missing.length) return 0;
+  const yearMatch = String(activeAcademic()?.sessionLabel || '').match(/(\d{4})/);
+  const startYear = yearMatch ? Number(yearMatch[1]) : new Date().getFullYear();
+  for (const st of missing) {
+    const prefix = String((startYear % 100) - 2 - Number(st.classCode.slice(1))).padStart(2, '0');
+    const used = all('SELECT username FROM users WHERE username GLOB ?', `${prefix}[0-9][0-9]`)
+      .map(r => Number(r.username.slice(2)));
+    let n = used.length ? Math.max(...used) + 1 : 1;
+    while (one('SELECT id FROM users WHERE LOWER(username) = ?', `${prefix}${String(n).padStart(2, '0')}`)) n++;
+    run('UPDATE users SET username = ? WHERE id = ?', `${prefix}${String(n).padStart(2, '0')}`, st.id);
+  }
+  return missing.length;
 }
 
 function initialsFromName(name) {
@@ -210,6 +269,164 @@ function ensureColumn(table, column, definition) {
   if (!exists) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
 }
 
+// ── Staff types ──
+// Teachers and admins sign in, and so do accountants / bursary officers (role 'admin'
+// limited to Finance and a read-only People view by finance-access.js); every other
+// staff type is a record only (users.role = 'staff', which can never sign in).
+const STAFF_TYPES = [
+  ['teacher', 'Teacher'], ['accountant', 'Accountant/Bursary Officer'], ['librarian', 'Librarian'],
+  ['registrar', 'Registrar'], ['transport_manager', 'Transport Manager'], ['hostel_manager', 'Hostel Manager'],
+  ['store_manager', 'Store Manager'], ['general_staff', 'General Staff / Others'], ['admin', 'Administrator'],
+];
+const STAFF_TYPE_KEYS = STAFF_TYPES.map(([key]) => key);
+const STAFF_ID_PREFIX = { teacher: 'TCH-', admin: 'ADM-', staff: 'STF-' };
+const EMPLOYMENT_STATUSES = ['Active', 'Left', 'Contract Ended', 'Suspended'];
+const DEFAULT_STAFF_DESIGNATIONS = [
+  'Head Of School', 'Assistant Head Of School', 'Head of Department', 'Classroom Teacher', 'Subject Teacher',
+  'Administrative', 'Officer I', 'Officer II', 'Childcare', 'Laboratory Attendant', 'Security/Watchman', 'Utility', 'Chauffeur',
+];
+// Add Staff form field → users column (text values, all optional)
+const STAFF_PROFILE_FIELDS = {
+  staffType: 'staff_type', title: 'title', surname: 'surname', otherNames: 'other_names', gender: 'gender',
+  phone: 'phone', designation: 'designation', email: 'email', dob: 'dob', religion: 'religion',
+  bloodGroup: 'blood_group', genotype: 'genotype', nationality: 'nationality', stateOfOrigin: 'state_of_origin',
+  lga: 'lga', town: 'town', permanentAddress: 'permanent_address', address: 'address',
+  qualifications: 'qualifications', dateOfAppointment: 'date_of_appointment', dateStarted: 'date_started',
+  department: 'department', areaOfWork: 'area_of_work',
+  employmentStatus: 'employment_status', dateOfLeaving: 'date_of_leaving', reasonForLeaving: 'reason_for_leaving',
+  nokName: 'nok_name', nokRelationship: 'nok_relationship', nokPhone: 'nok_phone', nokEmail: 'nok_email', nokAddress: 'nok_address',
+  emergencyName: 'emergency_name', emergencyRelationship: 'emergency_relationship', emergencyPhone: 'emergency_phone',
+  emergencyEmail: 'emergency_email', emergencyAddress: 'emergency_address',
+};
+const STAFF_PROFILE_COLUMNS = Object.values(STAFF_PROFILE_FIELDS)
+  .filter(col => !['gender', 'phone', 'email', 'dob', 'religion', 'blood_group', 'address', 'date_of_appointment'].includes(col));
+
+// Reads the Add/Edit Staff form. Returns { error } or the cleaned values.
+function readStaffForm(body) {
+  const staffType = cleanText(body.staffType);
+  if (!STAFF_TYPE_KEYS.includes(staffType)) return { error: 'Choose a staff type' };
+  const role = staffRoleForType(staffType);
+  const firstName = cleanText(body.firstName);
+  const surname = cleanText(body.surname);
+  if (!firstName) return { error: 'First name is required' };
+  const profile = {};
+  for (const [key, col] of Object.entries(STAFF_PROFILE_FIELDS)) {
+    profile[col] = cleanText(body[key]).slice(0, col.endsWith('address') || col === 'qualifications' ? 400 : 150) || null;
+  }
+  profile.staff_type = staffType;
+  profile.employment_status = EMPLOYMENT_STATUSES.find(st => st.toLowerCase() === String(profile.employment_status || '').toLowerCase()) || 'Active';
+  if (profile.email) {
+    profile.email = profile.email.toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(profile.email)) return { error: 'Enter a valid email address' };
+  }
+  const teacherType = role === 'teacher' ? cleanText(body.teacherType) : null;
+  if (role === 'teacher' && !['class_teacher', 'subject_teacher'].includes(teacherType)) {
+    return { error: 'Choose a teacher type' };
+  }
+  const name = [firstName, cleanText(body.otherNames), surname].filter(Boolean).join(' ');
+  return {
+    staffType, role, teacherType, name, firstName, profile,
+    id: cleanText(body.id).toUpperCase(),
+    initials: initialsFromName(`${firstName} ${surname}`),
+    password: cleanText(body.password),
+    autoPassword: !!body.autoPassword,
+    classCode: cleanText(body.classCode).toUpperCase(),
+    photoDataUrl: cleanText(body.photoDataUrl),
+  };
+}
+
+function staffRoleForType(staffType) {
+  return staffType === 'teacher' ? 'teacher' : staffType === 'admin' || staffType === 'accountant' ? 'admin' : 'staff';
+}
+
+// Points every record that refers to a user (foreign keys, plus the
+// assisting-teacher lists) at their new ID. Call inside a transaction, then
+// change users.id itself.
+function moveUserReferences(oldId, newId) {
+  db.exec('PRAGMA defer_foreign_keys = ON');
+  const tables = all("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'");
+  for (const { name: tableName } of tables) {
+    const escapedTable = tableName.replace(/"/g, '""');
+    const refs = all(`PRAGMA foreign_key_list("${escapedTable}")`)
+      .filter(ref => ref.table === 'users' && ref.to === 'id');
+    for (const ref of refs) {
+      const escapedColumn = ref.from.replace(/"/g, '""');
+      run(`UPDATE "${escapedTable}" SET "${escapedColumn}" = ? WHERE "${escapedColumn}" = ?`, newId, oldId);
+    }
+    if (tableName === 'class_subjects') {
+      const rows = all('SELECT rowid, assisting_teacher_ids FROM class_subjects WHERE assisting_teacher_ids IS NOT NULL');
+      for (const row of rows) {
+        const ids = String(row.assisting_teacher_ids).split(',').map(id => id.trim());
+        if (ids.includes(oldId)) {
+          run('UPDATE class_subjects SET assisting_teacher_ids = ? WHERE rowid = ?', ids.map(id => id === oldId ? newId : id).join(','), row.rowid);
+        }
+      }
+    }
+  }
+}
+
+// Non-teaching staff (accountants / bursary officers and records-only staff) are
+// staff, not admins or teachers: their IDs are STF-. Any given an ADM- or TCH- ID
+// (before this rule, or typed by hand) move to the next STF- one.
+const NOT_STAFF_ID = /^(ADM|TCH)-/;
+function isNonTeachingStaff(role, staffType) {
+  return role === 'staff' || staffType === 'accountant';
+}
+function moveNonTeachingStaffToStaffIds() {
+  const rows = all("SELECT id FROM users WHERE ((role = 'admin' AND staff_type = 'accountant') OR role = 'staff') AND (id LIKE 'ADM-%' OR id LIKE 'TCH-%')");
+  for (const { id } of rows) {
+    if (id === ownerAdminId()) continue;
+    const newId = nextStaffUserId('staff');
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      moveUserReferences(id, newId);
+      run('UPDATE users SET id = ? WHERE id = ?', newId, id);
+      db.exec('COMMIT');
+      console.log(`Staff ${id} is now ${newId}`);
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+}
+
+// Accountants / bursary officers sign in to (part of) the admin portal but are
+// non-teaching staff, so their IDs are STF- like the rest of the non-teaching staff.
+function nextStaffUserId(role, staffType) {
+  const prefix = (staffType !== 'accountant' && STAFF_ID_PREFIX[role]) || 'STF-';
+  const max = all('SELECT id FROM users WHERE id LIKE ?', `${prefix}%`)
+    .reduce((m, r) => Math.max(m, Number(r.id.slice(prefix.length)) || 0), 0);
+  return `${prefix}${String(max + 1).padStart(3, '0')}`;
+}
+
+// The users table was created allowing only student/teacher/admin. SQLite
+// can't ALTER a CHECK, but its documented writable_schema procedure can widen
+// one in place: the stored rows are untouched, only the rule text changes.
+function allowStaffRole() {
+  const table = one("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'users'");
+  const oldCheck = "CHECK(role IN ('student','teacher','admin'))";
+  if (!table || !table.sql.includes(oldCheck)) return;
+  db.enableDefensive(false);
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const version = one('PRAGMA schema_version').schema_version;
+    db.exec('PRAGMA writable_schema = ON');
+    run("UPDATE sqlite_master SET sql = ? WHERE type = 'table' AND name = 'users'",
+      table.sql.replace(oldCheck, "CHECK(role IN ('student','teacher','admin','staff'))"));
+    db.exec(`PRAGMA schema_version = ${version + 1}`);
+    db.exec('PRAGMA writable_schema = OFF');
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('PRAGMA writable_schema = OFF');
+    db.exec('ROLLBACK');
+    throw err;
+  } finally {
+    db.enableDefensive(true);
+  }
+  const check = one('PRAGMA integrity_check').integrity_check;
+  if (check !== 'ok') throw new Error(`users table check failed after widening roles: ${check}`);
+}
+
 function valueFromMeta(key, fallback = '') {
   return one('SELECT value FROM schema_meta WHERE key = ?', key)?.value || fallback;
 }
@@ -223,15 +440,104 @@ function setMeta(key, value) {
   );
 }
 
+// ── Admin levels ──
+// owner: the original admin (ADM-001), who can never be removed, switched off
+// or demoted, and is the only one who can make or unmake super admins.
+// super: can add, edit and remove ordinary admins (and anyone else), but not
+// other super admins or the owner. admin: runs the portal; cannot add, edit
+// or remove admin accounts.
+function ownerAdminId() {
+  const saved = valueFromMeta('owner_admin_id');
+  if (saved && one("SELECT id FROM users WHERE id = ? AND role = 'admin'", saved)) return saved;
+  const first = one("SELECT id FROM users WHERE id = 'ADM-001' AND role = 'admin'") || one("SELECT id FROM users WHERE role = 'admin' ORDER BY rowid LIMIT 1");
+  if (first) setMeta('owner_admin_id', first.id);
+  return first?.id || '';
+}
+
+// Whether pupils may start CBT exams on the online portal (exam servers always may)
+const cbtOnlineAllowed = () => EXAM_MODE || valueFromMeta('cbt_online_allowed', '') === '1';
+const CBT_AT_SCHOOL = 'CBT exams are written at school, on the exam computers.';
+
+function adminLevel(userOrId) {
+  const id = typeof userOrId === 'string' ? userOrId : userOrId?.id;
+  const row = id ? one('SELECT id, role, staff_type, super_admin AS superAdmin FROM users WHERE id = ?', id) : null;
+  if (!row || row.role !== 'admin' || financeAccess.isFinanceUser(row)) return null;
+  if (row.id === ownerAdminId()) return 'owner';
+  return row.superAdmin ? 'super' : 'admin';
+}
+
+// Why `actor` may not change, switch off or remove `targetId`'s account, or
+// null if they may. Non-admin accounts stay manageable by every admin.
+function adminGuard(actor, targetId) {
+  const target = adminLevel(targetId);
+  if (!target) return null;
+  const mine = adminLevel(actor);
+  if (target === 'owner') return 'The main super admin account cannot be changed, switched off or removed by anyone else';
+  if (target === 'super' && mine !== 'owner') return 'Only the main super admin can change, switch off or remove a super admin';
+  if (target === 'admin' && mine === 'admin') return 'Only a super admin can change, switch off or remove an administrator';
+  return null;
+}
+
 // Grade-based fallback comment: the highest min_score band the average
 // qualifies for, e.g. a band of 80-100 beats a band of 0-100 for a 92%.
+function attendanceCounts(studentId, sessionType) {
+  const total = one('SELECT COUNT(*) AS c FROM attendance_records WHERE person_id = ? AND session_type = ?', studentId, sessionType).c;
+  const present = one(
+    "SELECT COUNT(*) AS c FROM attendance_records WHERE person_id = ? AND session_type = ? AND status IN ('present','late')",
+    studentId, sessionType
+  ).c;
+  const absent = one(
+    "SELECT COUNT(*) AS c FROM attendance_records WHERE person_id = ? AND session_type = ? AND status = 'absent'",
+    studentId, sessionType
+  ).c;
+  return { total, present, absent };
+}
+
 function commentBankMatch(avgPct) {
   if (avgPct === null || avgPct === undefined) return null;
+  // "< max + 1" so an average like 79.5 still counts in a 65–79 range
+  // instead of falling in the gap before the 80–100 range.
   const row = one(
-    'SELECT comment FROM comment_bank WHERE ? >= min_score AND ? <= max_score ORDER BY min_score DESC LIMIT 1',
+    'SELECT comment FROM comment_bank WHERE ? >= min_score AND ? < max_score + 1 ORDER BY min_score DESC, id ASC LIMIT 1',
     avgPct, avgPct
   );
   return row ? row.comment : null;
+}
+
+// Starter Comments Bank, one set per grade band (A 80–100, B 65–79, C 55–64,
+// D 45–54, F 0–44). Added once (schema_meta flag) and only adds rows, so the
+// school's own comments are kept and anything they delete later stays deleted.
+// The first line in each band is the one used automatically on the report.
+const STARTER_COMMENTS = [
+  [80, 100, 'An excellent result. Keep up the outstanding work.'],
+  [80, 100, 'Outstanding performance this term. You are a joy to teach. Keep it up!'],
+  [80, 100, 'A brilliant result. Your hard work and good conduct are commendable.'],
+  [80, 100, 'Exceptional work. Keep aiming high and stay humble.'],
+  [65, 79, 'A very good result. With a little more effort you can reach the top.'],
+  [65, 79, 'Very good performance. Keep working hard and you will do even better.'],
+  [65, 79, 'You have done very well this term. Aim for excellence next term.'],
+  [65, 79, 'A commendable result. Stay focused and keep improving.'],
+  [55, 64, 'A good result. More effort will bring even better results.'],
+  [55, 64, 'Good performance. Pay more attention in class to improve further.'],
+  [55, 64, 'You can do better than this. Keep practising and stay focused.'],
+  [55, 64, 'A fair effort this term. Reading more at home will help you improve.'],
+  [45, 54, 'A fair result. You need to work harder next term.'],
+  [45, 54, 'There is room for improvement. Put in more effort and attention.'],
+  [45, 54, 'You need to be more serious with your studies to improve.'],
+  [45, 54, 'Fair performance. More practice and reading at home will help.'],
+  [0, 44, 'A weak result. You need to put in much more effort next term.'],
+  [0, 44, 'Needs serious improvement. Extra support at home and in school is advised.'],
+  [0, 44, 'You can do much better. Be more attentive and study harder.'],
+  [0, 44, 'This result is below expectation. Parents are advised to see the class teacher.'],
+];
+
+function seedStarterComments() {
+  if (valueFromMeta('comment_bank_starter_version') === '1') return;
+  for (const [min, max, text] of STARTER_COMMENTS) {
+    const exists = one('SELECT id FROM comment_bank WHERE comment = ?', text);
+    if (!exists) run('INSERT INTO comment_bank (min_score, max_score, comment) VALUES (?, ?, ?)', min, max, text);
+  }
+  setMeta('comment_bank_starter_version', '1');
 }
 
 // A student's report always needs a Form Teacher's and Head of School's
@@ -377,7 +683,7 @@ function createSchema() {
       helper_hint TEXT,
       tags TEXT,
       answer_explanation TEXT,
-      vetted INTEGER NOT NULL DEFAULT 0,
+      vetted INTEGER NOT NULL DEFAULT 1,
       taken_before INTEGER NOT NULL DEFAULT 0,
       archived INTEGER NOT NULL DEFAULT 0,
       created_by TEXT REFERENCES users(id),
@@ -533,6 +839,18 @@ function createSchema() {
     CREATE INDEX IF NOT EXISTS idx_attendance_lookup
       ON attendance_records (person_type, session_type, record_date, class_code);
 
+    CREATE TABLE IF NOT EXISTS attendance_summaries (
+      id INTEGER PRIMARY KEY,
+      academic_id INTEGER NOT NULL REFERENCES academic_terms(id),
+      student_id TEXT NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+      exam_type TEXT NOT NULL,
+      school_days INTEGER NOT NULL,
+      days_absent INTEGER NOT NULL,
+      updated_by TEXT NOT NULL REFERENCES users(id),
+      updated_at TEXT NOT NULL,
+      UNIQUE(academic_id, student_id, exam_type)
+    );
+
     CREATE TABLE IF NOT EXISTS teacher_assignments (
       id INTEGER PRIMARY KEY,
       teacher_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -540,6 +858,13 @@ function createSchema() {
       class_code TEXT NOT NULL REFERENCES classes(code),
       subject_id INTEGER NOT NULL REFERENCES subjects(id),
       UNIQUE(teacher_id, class_code, subject_id)
+    );
+
+    -- the subjects the class teacher handles in each class (set by the admin)
+    CREATE TABLE IF NOT EXISTS class_teacher_subjects (
+      class_code TEXT NOT NULL,
+      subject_id INTEGER NOT NULL,
+      PRIMARY KEY (class_code, subject_id)
     );
 
     CREATE TABLE IF NOT EXISTS result_batches (
@@ -642,6 +967,45 @@ function createSchema() {
   ensureColumn('users', 'signature_path', 'TEXT');
   ensureColumn('users', 'email', 'TEXT');
   ensureColumn('users', 'active', 'INTEGER NOT NULL DEFAULT 1');
+  ensureColumn('users', 'reset_token', 'TEXT');
+  ensureColumn('users', 'reset_token_expires', 'TEXT');
+  // Self-service profile fields (Profile page in every portal).
+  for (const col of ['dob', 'date_of_appointment', 'gender', 'religion', 'blood_group', 'address', 'phone', 'photo_path']) {
+    ensureColumn('users', col, 'TEXT');
+  }
+  allowStaffRole();
+  // Accountants / bursary officers used to be records only; they now sign in (limited to Finance).
+  // They get a password when an admin edits them (Staff > Edit) or through Forgot Password.
+  ensureColumn('users', 'password_unset', 'INTEGER NOT NULL DEFAULT 0');
+  // Add Staff form: staff type plus Bio Data / More Info / Work Details / Next of Kin
+  for (const col of STAFF_PROFILE_COLUMNS) ensureColumn('users', col, 'TEXT');
+  ensureColumn('users', 'archived', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn('users', 'super_admin', 'INTEGER NOT NULL DEFAULT 0');
+  // (after staff_type and super_admin exist, or a new database can't start)
+  all("SELECT id FROM users WHERE role = 'staff' AND staff_type = 'accountant'").forEach(u => run("UPDATE users SET role = 'admin', super_admin = 0, password = ?, password_unset = 1 WHERE id = ?", hashPassword(crypto.randomBytes(24).toString('hex')), u.id));
+  // a short sign-in name (e.g. a pupil's "2201"), besides the portal ID, Reg. No. and email
+  ensureColumn('users', 'username', 'TEXT');
+  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username ON users(LOWER(username)) WHERE username IS NOT NULL');
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS staff_designations (
+      id INTEGER PRIMARY KEY,
+      name TEXT NOT NULL UNIQUE COLLATE NOCASE
+    );
+  `);
+  if (!one('SELECT id FROM staff_designations LIMIT 1')) {
+    DEFAULT_STAFF_DESIGNATIONS.forEach(name => run('INSERT OR IGNORE INTO staff_designations (name) VALUES (?)', name));
+  }
+  ensureColumn('academic_terms', 'start_date', 'TEXT');
+  ensureColumn('academic_terms', 'end_date', 'TEXT');
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS term_holidays (
+      id INTEGER PRIMARY KEY,
+      academic_id INTEGER NOT NULL REFERENCES academic_terms(id) ON DELETE CASCADE,
+      holiday_date TEXT NOT NULL,
+      label TEXT NOT NULL,
+      UNIQUE(academic_id, holiday_date)
+    );
+  `);
   ensureColumn('students', 'parent_email', 'TEXT');
   ensureColumn('students', 'photo_path', 'TEXT');
   ensureColumn('result_batches', 'vetted_at', 'TEXT');
@@ -1554,7 +1918,9 @@ createSchema();
 createFeesSchema();
 createFinancePayrollSchema();
 createStoreAccountingSchema();
-if (IS_PROD) {
+if (EXAM_MODE) {
+  // everything comes from the exam pack loaded in the Exam Console
+} else if (IS_PROD) {
   bootstrapProduction();
 } else {
   seedDatabase();
@@ -1564,7 +1930,181 @@ if (IS_PROD) {
 }
 migratePlaintextPasswords();
 backfillMissingStudentUsers();
+if (!EXAM_MODE) seedStarterComments();
 loadGradeScale();
+// Enroll Students (wizard, families, bulk enrol, self registration)
+const enrolment = createEnrolment({
+  db, one, all, run, ensureColumn, valueFromMeta, setMeta, cleanText, readJson, sendJson, requireUser, hashPassword,
+  saveDataUrl, adminSetupPayload, initialsFromName, activeAcademic, classHasArms, parseXlsxFirstSheet,
+  DEFAULT_STUDENT_PASSWORD, makeStudentIdGenerator, assignClassTeacherToClass, adminLevel,
+});
+enrolment.createSchema();
+// View Students + Students Registry (class history, archive)
+const studentsMod = createStudents({
+  db, one, all, run, ensureColumn, cleanText, readJson, sendJson, requireUser, activeAcademic, adminSetupPayload,
+  zipFiles: enrolment.zipFiles, pupilRecord: enrolment.pupilRecord, schoolInfoFromMeta,
+  hashPassword, absoluteAssetPath, gradeScale: () => gradeScale, UPLOAD_DIR, DATA_DIR,
+});
+studentsMod.createSchema();
+// Academics › New Term Setup
+const termSetup = createTermSetup({
+  db, one, all, run, cleanText, readJson, sendJson, requireUser, valueFromMeta, setMeta,
+  activeAcademic, classHasArms, adminSetupPayload,
+  recordHistory: (...args) => studentsMod.recordHistory(...args),
+});
+termSetup.createSchema();
+// Finance: fees, income & expenses, payroll, store & inventory, accounting
+const finance = createFinance({
+  db, one, all, run, ensureColumn, valueFromMeta, setMeta, cleanText, readJson, sendJson, requireUser, saveDataUrl,
+  parseXlsxFirstSheet, activeAcademic, schoolInfoFromMeta, smtpConfigStatus, smtpSend, STAFF_TYPES, UPLOAD_DIR, DATA_DIR,
+  // finance changes go into the Security & Activity Log
+  audit: (req, user, action, detail) => security.audit(req, user, action, detail),
+  currentUser: req => sessionUser(req),
+});
+finance.createSchema();
+// Password rules, two-step admin login, activity log, idle sign-out, backups
+const security = createSecurity({
+  db, one, all, run, ensureColumn, cleanText, readJson, sendJson, requireUser, hashPassword, verifyPassword,
+  smtpConfigStatus, smtpSend, zipFiles: enrolment.zipFiles, IS_PROD, DATA_DIR, UPLOAD_DIR, REPORT_DIR, COOKIE_NAME, parseCookies, adminGuard,
+});
+security.createSchema();
+security.startBackups();
+// Offline (LAN) CBT: exam packs, exam-server kit, results upload, exam mode
+const cbtOffline = createCbtOffline({
+  db, one, all, run, ensureColumn, cleanText, readJson, sendJson, requireUser, zipFiles: enrolment.zipFiles,
+  markCbtAttempt, valueFromMeta, setMeta, ROOT, EXAM_MODE, PORT, paperQuestionSql,
+});
+cbtOffline.createSchema();
+// Exam servers connected to the portal with keys (sync down, push results up)
+const examSync = createExamSync({
+  db, one, all, run, ensureColumn, cleanText, readJson, sendJson, requireUser, valueFromMeta, setMeta,
+  adminLevel, schoolInfoFromMeta, ROOT, DATA_DIR, UPLOAD_DIR, EXAM_MODE, cbtOffline, paperQuestionSql,
+});
+examSync.createSchema();
+// CBT trial runs: Try as a pupil online; trial papers, testers and /check on the exam computer
+const cbtTrial = createCbtTrial({
+  db, one, all, run, ensureColumn, cleanText, readJson, sendJson, requireUser, sessionUser, hashPassword,
+  initialsFromName, firstNameFromName, valueFromMeta, setMeta, EXAM_MODE, cbtOffline, paperQuestionRows,
+});
+cbtTrial.createSchema();
+cbtTrial.ensureDefaultTesters();
+assignStudentUsernames();
+// after every module's tables exist, so all their references move too
+moveNonTeachingStaffToStaffIds();
+enrolment.onClassChange(id => studentsMod.recordHistory(id));
+// One-time cleanup: CBT questions used to need a manual admin "vet" step
+// before they were usable. That approval step was removed — any question
+// created before this change should still work immediately.
+run('UPDATE cbt_questions SET vetted = 1 WHERE vetted = 0');
+// Question banks: every question is filed under a session, a term and an exam
+// (Mid-Term Exam or Final Exam). Questions saved before banks existed (or copied
+// in without one) go into the current session and term, as Mid-Term Exam.
+ensureColumn('cbt_questions', 'session_label', 'TEXT');
+ensureColumn('cbt_questions', 'term_label', 'TEXT');
+ensureColumn('cbt_questions', 'exam_type', 'TEXT');
+{
+  const current = activeAcademic();
+  if (current) {
+    run(`UPDATE cbt_questions SET session_label = ? WHERE COALESCE(session_label, '') = ''`, current.sessionLabel);
+    run(`UPDATE cbt_questions SET term_label = ? WHERE COALESCE(term_label, '') = ''`, current.termLabel);
+  }
+  run(`UPDATE cbt_questions SET exam_type = 'Mid-Term Exam' WHERE COALESCE(exam_type, '') = ''`);
+}
+
+// ── CBT QUESTION BANKS ──
+// A bank is one class and subject + session + term + exam. An exam paper (a
+// cbt_schedule_subjects row) uses only the bank of its own schedule's session,
+// term and "For Exam"; a schedule with no exam type set uses both of that term's
+// banks. Labels are compared loosely ("2025-2026" = "2025/2026", any case).
+function bankLabelSql(col) {
+  return `REPLACE(LOWER(TRIM(COALESCE(${col}, ''))), '-', '/')`;
+}
+// SQL condition: question `q` is in the bank of paper `ss`
+function paperBankSql(q = 'q', ss = 'ss') {
+  return `${q}.class_code = ${ss}.class_code AND ${q}.subject_id = ${ss}.subject_id
+    AND EXISTS (SELECT 1 FROM cbt_schedules bk WHERE bk.id = ${ss}.schedule_id
+      AND ${bankLabelSql(`${q}.session_label`)} = ${bankLabelSql('bk.session_label')}
+      AND ${bankLabelSql(`${q}.term_label`)} = ${bankLabelSql('bk.term_label')}
+      AND (COALESCE(bk.for_exam, '') = '' OR ${q}.exam_type = bk.for_exam))`;
+}
+// SQL condition: question `q` is served to pupils in paper `ss` (in its bank, and live)
+function paperQuestionSql(q = 'q', ss = 'ss') {
+  return `${paperBankSql(q, ss)} AND ${q}.question_type = 'Multiple Choice Question' AND ${q}.vetted = 1 AND ${q}.archived = 0`;
+}
+// The bank a request names: { sessionLabel, termLabel, examType }, or an error
+function readQuestionBank(source) {
+  const get = key => cleanText(typeof source.get === 'function' ? source.get(key) : source[key]);
+  const bank = { sessionLabel: get('sessionLabel'), termLabel: get('termLabel'), examType: get('examType') };
+  if (!bank.sessionLabel || !bank.termLabel || !bank.examType) return { error: 'Choose the session, term and exam (mid-term or final) for this question bank' };
+  if (!EXAM_TYPES.includes(bank.examType)) return { error: 'The exam must be Mid-Term Exam or Final Exam' };
+  return { bank };
+}
+// SQL filter for a question list: any of session / term / exam may be left as "All"
+function bankFilterSql(source, q = 'q') {
+  const clauses = [];
+  const args = [];
+  const session = cleanText(source.get('sessionLabel'));
+  const term = cleanText(source.get('termLabel'));
+  const exam = cleanText(source.get('examType'));
+  if (session) { clauses.push(`${bankLabelSql(`${q}.session_label`)} = ${bankLabelSql('?')}`); args.push(session); }
+  if (term) { clauses.push(`${bankLabelSql(`${q}.term_label`)} = ${bankLabelSql('?')}`); args.push(term); }
+  if (exam) { clauses.push(`${q}.exam_type = ?`); args.push(exam); }
+  return { sql: clauses.map(c => ` AND ${c}`).join(''), args };
+}
+// "Pull" questions into another bank: each is copied (same class and subject) and the
+// original stays where it was. A question already in that bank (same wording) is skipped.
+function copyQuestionsToBank(questions, bank, userId) {
+  let copied = 0;
+  let skipped = 0;
+  const now = new Date().toISOString();
+  db.exec('BEGIN');
+  try {
+    for (const q of questions) {
+      const already = one(
+        `SELECT id FROM cbt_questions WHERE class_code = ? AND subject_id = ? AND question_text = ?
+           AND ${bankLabelSql('session_label')} = ${bankLabelSql('?')} AND ${bankLabelSql('term_label')} = ${bankLabelSql('?')} AND exam_type = ?`,
+        q.class_code, q.subject_id, q.question_text, bank.sessionLabel, bank.termLabel, bank.examType
+      );
+      if (already) { skipped += 1; continue; }
+      run(
+        `INSERT INTO cbt_questions (class_code, subject_id, question_type, question_text, marks, options, helper_hint, tags,
+           answer_explanation, vetted, created_by, created_at, session_label, term_label, exam_type)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)`,
+        q.class_code, q.subject_id, q.question_type, q.question_text, q.marks, q.options, q.helper_hint, q.tags,
+        q.answer_explanation, userId, now, bank.sessionLabel, bank.termLabel, bank.examType
+      );
+      copied += 1;
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+  return { copied, skipped };
+}
+// The sessions and terms a bank can be for: the school's terms, plus any older ones questions still use
+function questionBankTerms() {
+  const seen = new Set();
+  const terms = [];
+  const add = (sessionLabel, termLabel) => {
+    const key = `${sessionLabel}|${termLabel}`.toLowerCase().replace(/-/g, '/');
+    if (!sessionLabel || !termLabel || seen.has(key)) return;
+    seen.add(key);
+    terms.push({ sessionLabel, termLabel });
+  };
+  all('SELECT session_label AS s, term_label AS t FROM academic_terms').forEach(r => add(r.s, r.t));
+  all('SELECT DISTINCT session_label AS s, term_label AS t FROM cbt_questions').forEach(r => add(r.s, r.t));
+  return terms.sort((a, b) => b.sessionLabel.localeCompare(a.sessionLabel) || a.termLabel.localeCompare(b.termLabel));
+}
+
+// The questions pupils get in one paper, in the order they are served
+function paperQuestionRows(scheduleSubjectId, columns = 'q.id, q.question_text AS questionText, q.marks, q.options') {
+  return all(
+    `SELECT ${columns} FROM cbt_questions q JOIN cbt_schedule_subjects ss ON ss.id = ?
+     WHERE ${paperQuestionSql()} ORDER BY q.id`,
+    scheduleSubjectId
+  );
+}
 
 function sendJson(res, status, data, extraHeaders = {}) {
   const body = JSON.stringify(data);
@@ -1605,18 +2145,9 @@ function parseCookies(req) {
   }).filter(([key]) => key));
 }
 
+// Signed-in user for this request (security.js also signs out idle sessions)
 function sessionUser(req) {
-  const token = parseCookies(req)[COOKIE_NAME];
-  if (!token) return null;
-  const row = one(
-    `SELECT users.*
-     FROM sessions
-     JOIN users ON users.id = sessions.user_id
-     WHERE sessions.token = ? AND sessions.expires_at > ?`,
-    token,
-    new Date().toISOString()
-  );
-  return row || null;
+  return security.sessionUser(req);
 }
 
 function publicUser(row) {
@@ -1630,9 +2161,49 @@ function publicUser(row) {
     teacherType: row.teacher_type,
     chip: row.chip,
     grade: row.grade,
+    adminLevel: row.role === 'admin' ? adminLevel(row.id) : null,
+    scope: financeAccess.isFinanceUser(row) ? 'finance' : null,
+    trial: !!row.trial,
     email: row.email || '',
+    signaturePath: row.signature_path || '',
+    ...profileFields(row),
   };
 }
+
+// Students' gender, photo and DOB already live on their students row / the
+// report-sheet meta, so the profile reads (and writes) those same sources —
+// one value shows on both the Profile page and the printed result sheet.
+function profileFields(row) {
+  const fields = {
+    dob: row.dob || '',
+    dateOfAppointment: row.date_of_appointment || '',
+    gender: row.gender || '',
+    religion: row.religion || '',
+    bloodGroup: row.blood_group || '',
+    address: row.address || '',
+    phone: row.phone || '',
+    photoPath: row.photo_path || '',
+  };
+  if (row.role === 'student') {
+    const st = one('SELECT gender, photo_path FROM students WHERE id = ?', row.id);
+    if (st) {
+      fields.gender = st.gender === 'F' ? 'Female' : st.gender === 'M' ? 'Male' : (st.gender || '');
+      fields.photoPath = st.photo_path || '';
+    }
+  }
+  // A trial tester linked to a teacher shows that teacher's photo on the exam screen
+  if (row.trial && !fields.photoPath && row.trial_teacher_id) {
+    fields.photoPath = one('SELECT photo_path FROM users WHERE id = ?', row.trial_teacher_id)?.photo_path || '';
+  }
+  // The admin's profile signature *is* the Head of School signature that
+  // prints on result sheets (same value as Settings → Signatures).
+  if (row.role === 'admin') fields.signaturePath = valueFromMeta('head_signature_path', '');
+  return fields;
+}
+
+const PROFILE_GENDERS = ['Male', 'Female'];
+const PROFILE_BLOOD_GROUPS = ['A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-'];
+const STAFF_TITLES = ['mr', 'mrs', 'ms', 'miss', 'dr', 'prof', 'engr', 'chief', 'rev', 'pastor', 'barr', 'alhaji', 'alhaja', 'sir', 'madam'];
 
 function requireUser(req, res, role) {
   const user = sessionUser(req);
@@ -1658,12 +2229,91 @@ function activeAcademic() {
   return one('SELECT id, session_label AS sessionLabel, term_label AS termLabel FROM academic_terms WHERE is_active = 1');
 }
 
+// Anonymous Gregorian algorithm (Meeus/Jones/Butcher) for the date of Easter
+// Sunday in a given year — needed since Good Friday / Easter Monday shift
+// every year and can't just be hardcoded.
+function easterSunday(year) {
+  const a = year % 19;
+  const b = Math.floor(year / 100);
+  const c = year % 100;
+  const d = Math.floor(b / 4);
+  const e = b % 4;
+  const f = Math.floor((b + 8) / 25);
+  const g = Math.floor((b - f + 1) / 3);
+  const h = (19 * a + b - d - g + 15) % 30;
+  const i = Math.floor(c / 4);
+  const k = c % 4;
+  const l = (32 + 2 * e + 2 * i - h - k) % 7;
+  const m = Math.floor((a + 11 * h + 22 * l) / 451);
+  const month = Math.floor((h + l - 7 * m + 114) / 31);
+  const day = ((h + l - 7 * m + 114) % 31) + 1;
+  return new Date(Date.UTC(year, month - 1, day));
+}
+
+function isoDate(d) { return d.toISOString().slice(0, 10); }
+
+// Nigeria's fixed-date public holidays plus the Easter-derived ones. Islamic
+// holidays (Eid el-Fitr, Eid el-Kabir) follow the lunar calendar and can't be
+// computed reliably in advance, so those are left for the admin to add by
+// hand, same as any other school-specific closure day.
+function nigerianFixedHolidays(year) {
+  const easter = easterSunday(year);
+  const goodFriday = new Date(easter); goodFriday.setUTCDate(easter.getUTCDate() - 2);
+  const easterMonday = new Date(easter); easterMonday.setUTCDate(easter.getUTCDate() + 1);
+  return [
+    { date: `${year}-01-01`, label: "New Year's Day" },
+    { date: isoDate(goodFriday), label: 'Good Friday' },
+    { date: isoDate(easterMonday), label: 'Easter Monday' },
+    { date: `${year}-05-01`, label: "Workers' Day" },
+    { date: `${year}-05-27`, label: "Children's Day" },
+    { date: `${year}-06-12`, label: 'Democracy Day' },
+    { date: `${year}-10-01`, label: 'Independence Day' },
+    { date: `${year}-12-25`, label: 'Christmas Day' },
+    { date: `${year}-12-26`, label: 'Boxing Day' },
+  ];
+}
+
+// Idempotent: only inserts holidays that fall inside the range and aren't
+// already there (UNIQUE(academic_id, holiday_date) makes repeat calls safe).
+function seedHolidaysForRange(academicId, startDate, endDate) {
+  const startYear = Number(startDate.slice(0, 4));
+  const endYear = Number(endDate.slice(0, 4));
+  for (let y = startYear; y <= endYear; y++) {
+    for (const h of nigerianFixedHolidays(y)) {
+      if (h.date < startDate || h.date > endDate) continue;
+      try {
+        run('INSERT INTO term_holidays (academic_id, holiday_date, label) VALUES (?, ?, ?)', academicId, h.date, h.label);
+      } catch (err) { /* already exists */ }
+    }
+  }
+}
+
+// Counts weekdays (Mon-Fri) in [startDate, endDate] minus any that are
+// marked as a holiday. Returns null if the term has no date range set yet.
+// uptoDate (YYYY-MM-DD, optional): count only up to that day, e.g. mid-term so far
+function computeSchoolDays(academicId, uptoDate = null) {
+  const term = one('SELECT start_date AS startDate, end_date AS endDate FROM academic_terms WHERE id = ?', academicId);
+  if (!term || !term.startDate || !term.endDate) return null;
+  const holidays = new Set(all('SELECT holiday_date AS d FROM term_holidays WHERE academic_id = ?', academicId).map(r => r.d));
+  termSetup.holidayDates(term.startDate, term.endDate).forEach(d => holidays.add(d));
+  let count = 0;
+  const cursor = new Date(`${term.startDate}T00:00:00Z`);
+  const end = new Date(`${uptoDate && uptoDate < term.endDate ? uptoDate : term.endDate}T00:00:00Z`);
+  while (cursor <= end) {
+    const dow = cursor.getUTCDay();
+    if (dow !== 0 && dow !== 6 && !holidays.has(isoDate(cursor))) count++;
+    cursor.setUTCDate(cursor.getUTCDate() + 1);
+  }
+  return count;
+}
+
 function studentRowsForClass(classCode) {
   return all(
     `SELECT st.id, st.name, st.initials, st.gender, st.avg, st.att, st.class_code AS classCode,
-            st.class_arm_id AS classArmId, ca.name AS classArmName
+            st.class_arm_id AS classArmId, ca.name AS classArmName, st.photo_path AS photoPath, u.username
      FROM students st
      LEFT JOIN class_arms ca ON ca.id = st.class_arm_id
+     LEFT JOIN users u ON u.id = st.id
      WHERE st.class_code = ?
      ORDER BY st.name`,
     classCode
@@ -1672,6 +2322,7 @@ function studentRowsForClass(classCode) {
 
 function teacherContexts(teacherId) {
   const academic = activeAcademic();
+  const teacher = one('SELECT teacher_type AS teacherType FROM users WHERE id = ? AND role = ?', teacherId, 'teacher');
   const rows = all(
     `SELECT
        ta.id,
@@ -1688,7 +2339,12 @@ function teacherContexts(teacherId) {
      ORDER BY c.code, s.name`,
     teacherId
   );
-  return rows.map(row => ({
+  // each class keeps its place; within a primary class the subjects follow the school's order
+  const byClass = new Map();
+  rows.forEach(row => byClass.set(row.classCode, [...(byClass.get(row.classCode) || []), row]));
+  const ordered = [...byClass.entries()].flatMap(([classCode, list]) => sortSubjectsForClass(classCode, list));
+  return ordered.filter(row => teacher && row.teacherType === teacher.teacherType &&
+    (row.teacherType !== 'subject_teacher' || !isClassTeacherSubject(row.classCode, row.subjectId))).map(row => ({
     ...row,
     academicId: academic.id,
     sessionLabel: academic.sessionLabel,
@@ -1698,8 +2354,522 @@ function teacherContexts(teacherId) {
   }));
 }
 
+// Which subjects the class teacher handles in each class is set by the admin (the
+// Class Teacher Subjects table: a tick per subject per class), and every other subject
+// in a class can go to a subject teacher. A class starts from the school's original
+// rules below until the admin saves it, or a class teacher is first assigned to it.
+const CLASS_TEACHER_CORE_SUBJECT_RULES = [
+  { label: 'English Language', aliases: ['eng lang', 'english lang', 'english language', 'english'] },
+  { label: 'Maths', aliases: ['maths', 'math', 'mathematics'] },
+  { label: 'Social Studies', aliases: ['social studies', 'social study'] },
+  { label: 'Vocational Aptitude', aliases: ['vocational aptitude', 'vocational apt'], minYear: 2, maxYear: 6 },
+  { label: 'Health Education', aliases: ['health education', 'health ed'], onlyYear: 1 },
+  { label: 'V.A.T', aliases: ['v a t', 'vat', 'verbal reasoning'] },
+  { label: 'Bible Knowledge', aliases: ['bible knowledge'] },
+  { label: 'Creative Writing', aliases: ['creative writing'] },
+];
+
+function normalizedSubjectName(value) {
+  return String(value || '').toLowerCase().replace(/\([^)]*\)/g, ' ').replace(/[^a-z0-9]+/g, ' ').trim();
+}
+
+// The order the school lists primary (Year 1–6) subjects in, on the report sheet and
+// when results are entered. Each entry is the subject's name, then other spellings.
+// A subject not on the list comes after these, A–Z. Other classes stay A–Z.
+const PRIMARY_SUBJECT_ORDER = [
+  ['English Language', 'English'], ['Mathematics', 'Maths', 'Math'], ['Primary Science', 'Basic Science'],
+  ['Social Studies', 'Social Studies/Civic', 'Civic Education'], ['Q.A.T', 'QAT'], ['V.A.T', 'VAT'],
+  ['Fine Art', 'Fine Arts'], ['Yoruba Language', 'Yoruba'], ['Diction'], ['Computer', 'ICT'], ['French'],
+  ['Igbo Language', 'Igbo'], ['Music'], ['Vocational Aptitude'], ['Hand Writing', 'Handwriting'],
+  ['Creative Writing'], ['History'], ['C.R.K/I.R.K', 'CRK', 'C.R.K', 'IRK'],
+].map(names => names.map(normalizedSubjectName));
+
+function isPrimaryClass(classCode) {
+  return one('SELECT category FROM classes WHERE code = ?', classCode)?.category === 'Primary';
+}
+
+function primarySubjectRank(name) {
+  const key = normalizedSubjectName(name);
+  const rank = PRIMARY_SUBJECT_ORDER.findIndex(names => names.includes(key));
+  return rank === -1 ? PRIMARY_SUBJECT_ORDER.length : rank;
+}
+
+// Puts a primary class's subjects in the school's order; anything else is left as it is.
+// The list's rows only move; nothing in them changes.
+function sortSubjectsForClass(classCode, list, nameOf = row => row.subjectName) {
+  if (!isPrimaryClass(classCode)) return list;
+  return list
+    .map((row, i) => ({ row, i, rank: primarySubjectRank(nameOf(row)) }))
+    .sort((a, b) => a.rank - b.rank || (a.rank === PRIMARY_SUBJECT_ORDER.length
+      ? String(nameOf(a.row)).localeCompare(String(nameOf(b.row))) : 0) || a.i - b.i)
+    .map(item => item.row);
+}
+
+function classYearNumber(classCode) {
+  const cls = one('SELECT code, label FROM classes WHERE code = ?', classCode);
+  if (!cls) return null;
+  const match = String(cls.label).match(/\b(?:year|yr)\s*([1-6])\b/i) || String(cls.code).match(/^Y([1-6])$/i);
+  return match ? Number(match[1]) : null;
+}
+
+function classTeacherSubjectRules(classCode) {
+  const year = classYearNumber(classCode);
+  return CLASS_TEACHER_CORE_SUBJECT_RULES.filter(rule =>
+    (rule.onlyYear == null || rule.onlyYear === year) &&
+    (rule.minYear == null || (year != null && year >= rule.minYear && year <= rule.maxYear))
+  );
+}
+
+// The original rules' subjects that this class offers
+function ruleClassTeacherSubjectIds(classCode) {
+  const subjects = all('SELECT id, name FROM subjects');
+  return classTeacherSubjectRules(classCode).map(rule => subjects.find(subject =>
+    rule.aliases.includes(normalizedSubjectName(subject.name)) && one(
+      'SELECT id FROM class_subjects WHERE class_code = ? AND subject_id = ? LIMIT 1',
+      classCode,
+      subject.id
+    )
+  )).filter(Boolean).map(subject => subject.id);
+}
+
+function classTeacherSubjectsSetUp() {
+  try { return new Set(JSON.parse(valueFromMeta('class_teacher_subjects_classes', '[]'))); } catch { return new Set(); }
+}
+
+// The subject ids the class teacher handles in this class: the admin's ticks once the
+// class is set up; before that, the original rules plus whatever they already teach
+function classTeacherSubjectIds(classCode) {
+  if (classTeacherSubjectsSetUp().has(classCode)) {
+    return all('SELECT subject_id AS id FROM class_teacher_subjects WHERE class_code = ?', classCode).map(r => r.id);
+  }
+  return [...new Set([
+    ...ruleClassTeacherSubjectIds(classCode),
+    ...all("SELECT subject_id AS id FROM teacher_assignments WHERE class_code = ? AND teacher_type = 'class_teacher'", classCode).map(r => r.id),
+  ])];
+}
+
+function saveClassTeacherSubjectIds(classCode, subjectIds) {
+  run('DELETE FROM class_teacher_subjects WHERE class_code = ?', classCode);
+  subjectIds.forEach(id => run('INSERT OR IGNORE INTO class_teacher_subjects (class_code, subject_id) VALUES (?, ?)', classCode, Number(id)));
+  const setUp = classTeacherSubjectsSetUp();
+  setUp.add(classCode);
+  setMeta('class_teacher_subjects_classes', JSON.stringify([...setUp]));
+}
+
+function isClassTeacherSubject(classCode, subjectId) {
+  return classTeacherSubjectIds(classCode).includes(Number(subjectId));
+}
+
+// Once, at startup: classes that already have a class teacher are set up from what
+// they have now, so nothing changes until the admin edits them
+function setUpClassTeacherSubjects() {
+  if (EXAM_MODE || valueFromMeta('class_teacher_subjects_seeded', '')) return;
+  const setUp = classTeacherSubjectsSetUp();
+  all("SELECT DISTINCT class_code AS classCode FROM teacher_assignments WHERE teacher_type = 'class_teacher'")
+    .filter(r => !setUp.has(r.classCode))
+    .forEach(r => saveClassTeacherSubjectIds(r.classCode, classTeacherSubjectIds(r.classCode)));
+  setMeta('class_teacher_subjects_seeded', '1');
+}
+
+// The school's subject lists for the nursery classes. Each entry is the name to use when
+// the subject doesn't exist yet, then other spellings that mean the same subject.
+const NURSERY_CLASS_SUBJECTS = {
+  RC: [['Numeracy'], ['Literacy'], ['Elementary Science'], ['Practical Life', 'Practical'], ['Sensorial Studies', 'Sensorial'],
+    ['Cultural Studies', 'Cultural', 'Culture'], ['Bible Knowledge'], ['Fine Art', 'Fine Arts'], ['Rhymes', 'Rhyme']],
+  PS1: [['Numeracy'], ['Literacy'], ['Elementary Science'], ['Social Studies'], ['Practical Life', 'Practical'],
+    ['Sensorial Studies', 'Sensorial'], ['Diction'], ['Bible Knowledge'], ['Computer'], ['Fine Art', 'Fine Arts'], ['Rhymes', 'Rhyme']],
+  PS2: [['Numeracy'], ['Literacy'], ['Elementary Science'], ['Social Studies'], ['V.A.T', 'VAT', 'Verbal Reasoning'],
+    ['Q.A.T', 'QAT', 'Quantitative Reasoning', 'Quantitative Reason'], ['Health Education'], ['Diction'], ['Bible Knowledge'], ['Computer'],
+    ['Fine Art', 'Fine Arts'], ['Handwriting', 'Hand Writing'], ['Rhymes', 'Rhyme']],
+  KG: [['Numeracy'], ['Literacy'], ['Cultural Studies', 'Cultural', 'Culture'], ['News & Conversation'],
+    ['Practical Life', 'Practical'], ['Bible Knowledge'], ['Rhymes', 'Rhyme'], ['Fine Art', 'Fine Arts']],
+};
+
+// Once per metaKey, at startup: each nursery class gets exactly its list. A subject the class
+// had that isn't on the list comes off, unless scores are already saved for it there; with
+// removeScored it comes off the class's list anyway, and its saved scores and teacher stay.
+// With toClassTeacher the class teacher takes every listed subject no subject teacher has there.
+function applyNurseryClassSubjects(metaKey = 'nursery_class_subjects_v1', classCodes = Object.keys(NURSERY_CLASS_SUBJECTS), removeScored = false, toClassTeacher = false) {
+  if (EXAM_MODE || valueFromMeta(metaKey, '')) return;
+  const hasScores = (classCode, subjectId) =>
+    one('SELECT id FROM result_batches WHERE class_code = ? AND subject_id = ? LIMIT 1', classCode, subjectId) ||
+    one(`SELECT sc.id FROM cbt_scores sc JOIN cbt_schedule_subjects ss ON ss.id = sc.schedule_subject_id
+         WHERE ss.class_code = ? AND ss.subject_id = ? LIMIT 1`, classCode, subjectId);
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    Object.entries(NURSERY_CLASS_SUBJECTS).forEach(([classCode, list]) => {
+      if (!classCodes.includes(classCode) || !one('SELECT code FROM classes WHERE code = ?', classCode)) return;
+      const wanted = list.map(([label, ...aliases]) => {
+        const names = [label, ...aliases].map(normalizedSubjectName);
+        let subject = all('SELECT id, name FROM subjects').find(s => names.includes(normalizedSubjectName(s.name)));
+        if (!subject) {
+          run('INSERT INTO subjects (name) VALUES (?)', label);
+          subject = one('SELECT id FROM subjects WHERE name = ?', label);
+        }
+        if (!one('SELECT id FROM class_subjects WHERE class_code = ? AND subject_id = ? LIMIT 1', classCode, subject.id)) {
+          run('INSERT INTO class_subjects (subject_id, class_code) VALUES (?, ?)', subject.id, classCode);
+        }
+        return subject.id;
+      });
+      all('SELECT DISTINCT subject_id AS id FROM class_subjects WHERE class_code = ?', classCode)
+        .filter(({ id }) => !wanted.includes(id))
+        .forEach(({ id }) => {
+          if (hasScores(classCode, id)) {
+            if (removeScored) {
+              run('DELETE FROM class_subjects WHERE class_code = ? AND subject_id = ?', classCode, id);
+              run('DELETE FROM class_teacher_subjects WHERE class_code = ? AND subject_id = ?', classCode, id);
+              console.log(`Nursery subjects: took subject ${id} off ${classCode}'s list; its saved scores stay`);
+              return;
+            }
+            console.log(`Nursery subjects: kept subject ${id} in ${classCode} because scores are saved for it`);
+            return;
+          }
+          run('DELETE FROM class_subjects WHERE class_code = ? AND subject_id = ?', classCode, id);
+          run('DELETE FROM class_teacher_subjects WHERE class_code = ? AND subject_id = ?', classCode, id);
+          run('DELETE FROM teacher_assignments WHERE class_code = ? AND subject_id = ?', classCode, id);
+        });
+      if (toClassTeacher) giveSubjectsToClassTeacher(classCode, wanted);
+    });
+    setMeta(metaKey, '1');
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+}
+
+// CBT questions and student scores saved for a subject, in one class or in all of them
+function subjectUsage(subjectId, classCode = null) {
+  const inClass = classCode ? ' AND class_code = ?' : '';
+  const args = classCode ? [subjectId, classCode] : [subjectId];
+  const questions = one(`SELECT COUNT(*) AS n FROM cbt_questions WHERE subject_id = ?${inClass}`, ...args).n;
+  const resultScores = one(`SELECT COUNT(*) AS n FROM result_entries re JOIN result_batches rb ON rb.id = re.batch_id
+                            WHERE rb.subject_id = ?${inClass.replace('class_code', 'rb.class_code')}`, ...args).n;
+  const cbtScores = one(`SELECT COUNT(*) AS n FROM cbt_scores sc JOIN cbt_schedule_subjects ss ON ss.id = sc.schedule_subject_id
+                         WHERE ss.subject_id = ?${inClass.replace('class_code', 'ss.class_code')}`, ...args).n;
+  return { questions, scores: resultScores + cbtScores };
+}
+
+// The class teacher takes these subjects of the class (ticked for them, so a class teacher
+// assigned later gets them too), except any a subject teacher already teaches there
+function giveSubjectsToClassTeacher(classCode, subjectIds) {
+  const classTeacher = one("SELECT teacher_id AS id FROM teacher_assignments WHERE class_code = ? AND teacher_type = 'class_teacher' LIMIT 1", classCode)?.id;
+  const offered = new Set(all('SELECT DISTINCT subject_id AS id FROM class_subjects WHERE class_code = ?', classCode).map(r => r.id));
+  const ticks = new Set(classTeacherSubjectIds(classCode).filter(id => offered.has(id)));
+  subjectIds.filter(id => offered.has(id) && !subjectTeacherOnlySubjectIds(classCode).includes(id) && !one("SELECT id FROM teacher_assignments WHERE class_code = ? AND subject_id = ? AND teacher_type = 'subject_teacher' LIMIT 1", classCode, id))
+    .forEach(id => {
+      ticks.add(id);
+      if (classTeacher) giveSubjectToClassTeacher(classTeacher, classCode, id);
+    });
+  saveClassTeacherSubjectIds(classCode, [...ticks]);
+}
+
+// Nursery subjects a subject teacher takes, so they never go to the class teacher
+const NURSERY_SUBJECT_TEACHER_SUBJECTS = { PS1: ['diction'], PS2: ['diction'] };
+
+function subjectTeacherOnlySubjectIds(classCode) {
+  const names = NURSERY_SUBJECT_TEACHER_SUBJECTS[classCode] || [];
+  return names.length ? all('SELECT id, name FROM subjects').filter(s => names.includes(normalizedSubjectName(s.name))).map(s => s.id) : [];
+}
+
+// Once, at startup: those subjects come off the class teacher in their classes, so the
+// admin can give them to a subject teacher and that teacher sees them. The class teacher
+// keeps one only if they already saved results for it.
+function nurserySubjectTeacherSubjectsOffClassTeacher() {
+  if (EXAM_MODE || valueFromMeta('nursery_subject_teacher_subjects_v1', '')) return;
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    Object.keys(NURSERY_SUBJECT_TEACHER_SUBJECTS).filter(code => one('SELECT code FROM classes WHERE code = ?', code)).forEach(classCode => {
+      const ids = subjectTeacherOnlySubjectIds(classCode);
+      const kept = [];
+      ids.forEach(id => {
+        const row = one("SELECT id FROM teacher_assignments WHERE class_code = ? AND subject_id = ? AND teacher_type = 'class_teacher' LIMIT 1", classCode, id);
+        if (row && assignmentHasResults(row.id)) {
+          kept.push(id);
+          console.log(`Nursery subjects: subject ${id} stays with ${classCode}'s class teacher; they have saved results for it`);
+        } else if (row) {
+          run('DELETE FROM teacher_assignments WHERE id = ?', row.id);
+        }
+      });
+      if (classTeacherSubjectsSetUp().has(classCode)) {
+        saveClassTeacherSubjectIds(classCode, classTeacherSubjectIds(classCode).filter(id => !ids.includes(id) || kept.includes(id)));
+      }
+    });
+    setMeta('nursery_subject_teacher_subjects_v1', '1');
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+}
+
+// Once, at startup: in the other nursery classes the class teacher takes every subject on
+// the class's list, the ones the admin added included; nothing comes off
+function nurseryClassTeachersTakeTheirSubjects() {
+  if (EXAM_MODE || valueFromMeta('nursery_class_teacher_subjects_v1', '')) return;
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    ['RC', 'PS1', 'PS2'].filter(code => one('SELECT code FROM classes WHERE code = ?', code)).forEach(code =>
+      giveSubjectsToClassTeacher(code, all('SELECT DISTINCT subject_id AS id FROM class_subjects WHERE class_code = ?', code).map(r => r.id)));
+    setMeta('nursery_class_teacher_subjects_v1', '1');
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+}
+
+// A class subject row that already covers this subject for the arm and term given
+// (a row for all arms or all terms covers each arm or term)
+function coveringClassSubject(subjectId, classCode, classArmId, term, exceptId = 0) {
+  return one(`SELECT id FROM class_subjects WHERE subject_id = ? AND class_code = ? AND id != ?
+                AND (class_arm_id IS NULL OR class_arm_id IS ?) AND (term IS NULL OR term = '' OR term IS ?)
+              ORDER BY class_arm_id IS NOT NULL, COALESCE(term, '') != '', id LIMIT 1`,
+  subjectId, classCode, exceptId, classArmId, term);
+}
+
+// Once, at startup: repeats of a class subject (saved before repeats were refused) fold into
+// the row that covers them; teachers allocated to a repeat move to the row kept
+function mergeRepeatedClassSubjects(metaKey = 'class_subject_repeats_merged_v1') {
+  if (EXAM_MODE || valueFromMeta(metaKey, '')) return;
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    let merged = 0;
+    all(`SELECT * FROM class_subjects ORDER BY class_arm_id IS NULL, COALESCE(term, '') = '', id DESC`).forEach(row => {
+      const keep = coveringClassSubject(row.subject_id, row.class_code, row.class_arm_id, row.term || null, row.id);
+      if (!keep) return;
+      run(`UPDATE class_subjects SET teacher_in_charge_id = COALESCE(teacher_in_charge_id, ?), assisting_teacher_ids = COALESCE(assisting_teacher_ids, ?),
+             pass_mark = COALESCE(pass_mark, ?), full_mark = COALESCE(full_mark, ?), attributes = COALESCE(attributes, ?) WHERE id = ?`,
+      row.teacher_in_charge_id, row.assisting_teacher_ids, row.pass_mark, row.full_mark, row.attributes, keep.id);
+      run('UPDATE subject_teacher_allocations SET class_subject_id = ? WHERE class_subject_id = ?', keep.id, row.id);
+      run('DELETE FROM class_subjects WHERE id = ?', row.id);
+      merged++;
+    });
+    if (merged) console.log(`Class subjects: merged ${merged} repeated row${merged === 1 ? '' : 's'}`);
+    setMeta(metaKey, '1');
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+}
+
+// Subjects the school now teaches under one name: the first name is kept, the second is
+// another spelling of it, and a subject under any later name folds into it
+const COMBINED_SUBJECTS = [
+  ['V.A.T', 'VAT', 'Verbal Reasoning'],
+  ['Q.A.T', 'QAT', 'Quantitative Reasoning', 'Quantitative Reason'],
+];
+
+// Once, at startup: each combined subject's other names fold into the one kept. Its classes,
+// teachers, scores and CBT questions move across; a row the kept subject already has (same
+// class, arm and term, or same teacher and class) takes the moved one's place. The old
+// subject is removed once nothing points at it.
+function combineSubjects() {
+  if (EXAM_MODE || valueFromMeta('combined_subjects_vat_qat_v1', '')) return;
+  const tables = all("SELECT name FROM sqlite_master WHERE type = 'table'").map(t => t.name)
+    .filter(name => all(`PRAGMA table_info(${name})`).some(col => col.name === 'subject_id'));
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    COMBINED_SUBJECTS.forEach(([label, spelling, ...others]) => {
+      const keepNames = [label, spelling].map(normalizedSubjectName);
+      const otherNames = others.map(normalizedSubjectName);
+      const subjects = all('SELECT id, name FROM subjects ORDER BY id');
+      let keep = subjects.find(s => keepNames.includes(normalizedSubjectName(s.name)));
+      const olds = subjects.filter(s => otherNames.includes(normalizedSubjectName(s.name)));
+      if (!keep && !olds.length) return;
+      if (!keep) keep = olds.shift();
+      run('UPDATE subjects SET name = ? WHERE id = ?', label, keep.id);
+      olds.forEach(old => {
+        // scores saved under both names for the same class and exam would show twice, so
+        // such a subject stays as it is for the admin to sort out
+        const both = one(`SELECT a.class_code AS classCode FROM result_batches a JOIN result_batches b
+            ON b.class_code = a.class_code AND b.academic_id = a.academic_id AND b.exam_type = a.exam_type
+            WHERE a.subject_id = ? AND b.subject_id = ? LIMIT 1`, old.id, keep.id) ||
+          one(`SELECT a.class_code AS classCode FROM cbt_schedule_subjects a JOIN cbt_schedule_subjects b
+            ON b.schedule_id = a.schedule_id AND b.class_code = a.class_code AND b.class_arm_id IS a.class_arm_id
+            WHERE a.subject_id = ? AND b.subject_id = ? LIMIT 1`, old.id, keep.id);
+        if (both) {
+          console.log(`Subjects: ${old.name} not folded into ${label}; ${both.classCode} has scores saved under both for the same exam`);
+          return;
+        }
+        tables.forEach(t => run(`UPDATE OR IGNORE ${t} SET subject_id = ? WHERE subject_id = ?`, keep.id, old.id));
+        run('DELETE FROM class_teacher_subjects WHERE subject_id = ?', old.id);
+        all('SELECT * FROM class_subjects WHERE subject_id = ?', old.id).forEach(row => {
+          const same = one('SELECT id FROM class_subjects WHERE subject_id = ? AND class_code = ? AND class_arm_id IS ? AND term IS ?',
+            keep.id, row.class_code, row.class_arm_id, row.term);
+          run('UPDATE subject_teacher_allocations SET class_subject_id = ? WHERE class_subject_id = ?', same.id, row.id);
+          run('DELETE FROM class_subjects WHERE id = ?', row.id);
+        });
+        all('SELECT id, teacher_id, class_code FROM teacher_assignments WHERE subject_id = ?', old.id).forEach(row => {
+          const same = one('SELECT id FROM teacher_assignments WHERE teacher_id = ? AND class_code = ? AND subject_id = ?',
+            row.teacher_id, row.class_code, keep.id);
+          run('UPDATE OR IGNORE result_batches SET assignment_id = ? WHERE assignment_id = ?', same.id, row.id);
+          if (!assignmentHasResults(row.id)) run('DELETE FROM teacher_assignments WHERE id = ?', row.id);
+        });
+        const left = tables.filter(t => one(`SELECT COUNT(*) AS n FROM ${t} WHERE subject_id = ?`, old.id).n);
+        if (left.length) console.log(`Subjects: ${old.name} kept beside ${label}; both have saved ${left.join(', ')} for the same class`);
+        else run('DELETE FROM subjects WHERE id = ?', old.id);
+      });
+    });
+    setMeta('combined_subjects_vat_qat_v1', '1');
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+  mergeRepeatedClassSubjects('class_subject_repeats_merged_v2');
+}
+
+const assignmentHasResults = id => one('SELECT COUNT(*) AS n FROM result_batches WHERE assignment_id = ?', id).n > 0;
+
+// The class teacher takes over a subject in their class: their own assignment is
+// updated, or a subject teacher's is handed over (saved results go with it), or one is made
+function giveSubjectToClassTeacher(teacherId, classCode, subjectId) {
+  const mine = one("SELECT id FROM teacher_assignments WHERE class_code = ? AND subject_id = ? AND teacher_type = 'class_teacher' LIMIT 1", classCode, subjectId);
+  const theirs = one("SELECT id FROM teacher_assignments WHERE class_code = ? AND subject_id = ? AND teacher_type = 'subject_teacher' LIMIT 1", classCode, subjectId);
+  if (mine) {
+    run('UPDATE teacher_assignments SET teacher_id = ? WHERE id = ?', teacherId, mine.id);
+    if (theirs && !assignmentHasResults(theirs.id)) run('DELETE FROM teacher_assignments WHERE id = ?', theirs.id);
+  } else if (theirs) {
+    run("UPDATE teacher_assignments SET teacher_id = ?, teacher_type = 'class_teacher' WHERE id = ?", teacherId, theirs.id);
+  } else {
+    run("INSERT INTO teacher_assignments (teacher_id, teacher_type, class_code, subject_id) VALUES (?, 'class_teacher', ?, ?)", teacherId, classCode, subjectId);
+  }
+}
+
+// The admin's ticks for one class. A subject newly ticked moves to the class teacher;
+// one unticked moves to the subject teacher chosen in handover (saved results go with
+// it), or is left without a teacher if it has no saved results. Returns notes for the admin.
+function setClassTeacherSubjects(classCode, subjectIds, handover = {}) {
+  if (!one('SELECT code FROM classes WHERE code = ?', classCode)) return { error: 'Choose a valid class' };
+  // a subject the class offers, or one the class teacher already has (even if it's
+  // missing from the class's subject list)
+  const before = classTeacherSubjectIds(classCode);
+  const allowed = new Set([...all('SELECT DISTINCT subject_id AS id FROM class_subjects WHERE class_code = ?', classCode).map(r => r.id), ...before]);
+  const next = [...new Set((subjectIds || []).map(Number))].filter(id => allowed.has(id));
+  const classTeacher = one("SELECT teacher_id AS id FROM teacher_assignments WHERE class_code = ? AND teacher_type = 'class_teacher' LIMIT 1", classCode)?.id || null;
+  const subjectName = id => one('SELECT name FROM subjects WHERE id = ?', id)?.name || `Subject ${id}`;
+  const removed = before.filter(id => !next.includes(id));
+  const added = next.filter(id => !before.includes(id));
+  // check every unticked subject before changing anything
+  const needsTeacher = [];
+  for (const id of removed) {
+    const row = one("SELECT id FROM teacher_assignments WHERE class_code = ? AND subject_id = ? AND teacher_type = 'class_teacher' LIMIT 1", classCode, id);
+    const target = cleanText(handover[id] || '').toUpperCase();
+    if (target && !one("SELECT id FROM users WHERE id = ? AND role = 'teacher' AND teacher_type = 'subject_teacher'", target)) return { error: `Choose a Subject Teacher for ${subjectName(id)}` };
+    if (row && !target && assignmentHasResults(row.id)) needsTeacher.push(subjectName(id));
+  }
+  if (needsTeacher.length) return { error: `${needsTeacher.join(', ')} ${needsTeacher.length === 1 ? 'has' : 'have'} saved results. Choose the Subject Teacher who takes ${needsTeacher.length === 1 ? 'it' : 'them'} over, so the results go with ${needsTeacher.length === 1 ? 'it' : 'them'}.` };
+  const notes = [];
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    for (const id of removed) {
+      const row = one("SELECT id FROM teacher_assignments WHERE class_code = ? AND subject_id = ? AND teacher_type = 'class_teacher' LIMIT 1", classCode, id);
+      const target = cleanText(handover[id] || '').toUpperCase();
+      const existing = one("SELECT id FROM teacher_assignments WHERE class_code = ? AND subject_id = ? AND teacher_type = 'subject_teacher' LIMIT 1", classCode, id);
+      if (target && existing) {
+        run('UPDATE teacher_assignments SET teacher_id = ? WHERE id = ?', target, existing.id);
+        if (row) run('DELETE FROM teacher_assignments WHERE id = ?', row.id);
+      } else if (target && row) {
+        run("UPDATE teacher_assignments SET teacher_id = ?, teacher_type = 'subject_teacher' WHERE id = ?", target, row.id);
+      } else if (target) {
+        run("INSERT INTO teacher_assignments (teacher_id, teacher_type, class_code, subject_id) VALUES (?, 'subject_teacher', ?, ?)", target, classCode, id);
+      } else {
+        if (row) run('DELETE FROM teacher_assignments WHERE id = ?', row.id);
+        if (!existing) notes.push(`${subjectName(id)} has no teacher in this class now. Assign it to a Subject Teacher.`);
+      }
+    }
+    for (const id of added) {
+      if (classTeacher) giveSubjectToClassTeacher(classTeacher, classCode, id);
+      else notes.push(`${subjectName(id)} moves to the class teacher once one is assigned to this class.`);
+    }
+    saveClassTeacherSubjectIds(classCode, next);
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+  return { notes };
+}
+
+function assignClassTeacherToClass(teacherId, classCode, transactionManaged = false) {
+  const teacher = one("SELECT id, teacher_type AS teacherType FROM users WHERE id = ? AND role = 'teacher'", teacherId);
+  const cls = one('SELECT code FROM classes WHERE code = ?', classCode);
+  if (!teacher || teacher.teacherType !== 'class_teacher') return { error: 'Choose a registered Class Teacher' };
+  if (!cls) return { error: 'Choose a valid class' };
+  if (!transactionManaged) db.exec('BEGIN IMMEDIATE');
+  try {
+    // a class not set up yet starts from the original rules (adding any subject missing)
+    if (!classTeacherSubjectsSetUp().has(classCode)) {
+      classTeacherSubjectRules(classCode).forEach(rule => {
+        let subject = all('SELECT id, name FROM subjects').find(item => rule.aliases.includes(normalizedSubjectName(item.name)));
+        if (!subject) {
+          run('INSERT OR IGNORE INTO subjects (name) VALUES (?)', rule.label);
+          subject = one('SELECT id, name FROM subjects WHERE name = ?', rule.label);
+        }
+        const offering = one(
+          'SELECT id FROM class_subjects WHERE class_code = ? AND subject_id = ? LIMIT 1',
+          classCode,
+          subject.id
+        );
+        if (!offering) run('INSERT INTO class_subjects (subject_id, class_code) VALUES (?, ?)', subject.id, classCode);
+      });
+      saveClassTeacherSubjectIds(classCode, classTeacherSubjectIds(classCode));
+    }
+    classTeacherSubjectIds(classCode).forEach(subjectId => giveSubjectToClassTeacher(teacherId, classCode, subjectId));
+    if (!transactionManaged) db.exec('COMMIT');
+  } catch (err) {
+    if (!transactionManaged) db.exec('ROLLBACK');
+    throw err;
+  }
+  return { classesAssigned: 1 };
+}
+
+// A subject teacher takes a subject in the classes chosen (all the classes offering it if
+// none are chosen), except classes where the class teacher handles it. Taking it over
+// from another subject teacher hands their assignment on, so saved results go with it.
+function assignSubjectTeacherAcrossClasses(teacherId, subjectId, classCodes = null) {
+  const teacher = one("SELECT id, teacher_type AS teacherType FROM users WHERE id = ? AND role = 'teacher'", teacherId);
+  const subject = one('SELECT id FROM subjects WHERE id = ?', Number(subjectId));
+  if (!teacher || teacher.teacherType !== 'subject_teacher') return { error: 'Choose a registered Subject Teacher' };
+  if (!subject) return { error: 'Choose a valid subject' };
+  const offered = all('SELECT DISTINCT class_code AS classCode FROM class_subjects WHERE subject_id = ? ORDER BY class_code', Number(subjectId));
+  if (!offered.length) return { error: 'This subject is not assigned to any class yet' };
+  const chosen = Array.isArray(classCodes) ? offered.filter(({ classCode }) => classCodes.map(c => String(c).toUpperCase()).includes(classCode)) : offered;
+  if (!chosen.length) return { error: 'Choose at least one class' };
+  const classes = chosen.filter(({ classCode }) => !isClassTeacherSubject(classCode, subjectId));
+  if (!classes.length) return { error: 'The class teacher handles this subject in the classes chosen. Untick it for those classes under Academics › Classes › Assigned Teachers first.' };
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    classes.forEach(({ classCode }) => {
+      const assignment = one(
+        "SELECT id FROM teacher_assignments WHERE class_code = ? AND subject_id = ? AND teacher_type = 'subject_teacher' LIMIT 1",
+        classCode,
+        Number(subjectId)
+      );
+      if (assignment) {
+        run('UPDATE teacher_assignments SET teacher_id = ? WHERE id = ?', teacherId, assignment.id);
+      } else {
+        run(
+          "INSERT INTO teacher_assignments (teacher_id, teacher_type, class_code, subject_id) VALUES (?, 'subject_teacher', ?, ?)",
+          teacherId,
+          classCode,
+          Number(subjectId)
+        );
+      }
+    });
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+  return { classesAssigned: classes.length, skipped: chosen.length - classes.length };
+}
+
 function assignmentForTeacher(contextId, teacherId) {
-  return one(
+  const assignment = one(
     `SELECT ta.*, s.name AS subjectName, c.label AS classLabel
      FROM teacher_assignments ta
      JOIN subjects s ON s.id = ta.subject_id
@@ -1708,6 +2878,10 @@ function assignmentForTeacher(contextId, teacherId) {
     Number(contextId),
     teacherId
   );
+  const teacher = one('SELECT teacher_type AS teacherType FROM users WHERE id = ? AND role = ?', teacherId, 'teacher');
+  if (!assignment || !teacher || assignment.teacher_type !== teacher.teacherType) return null;
+  if (teacher.teacherType === 'subject_teacher' && isClassTeacherSubject(assignment.class_code, assignment.subject_id)) return null;
+  return assignment;
 }
 
 function formatSavedAt(iso) {
@@ -1842,13 +3016,19 @@ function saveDataUrl(dataUrl, prefix, dir = UPLOAD_DIR) {
   const fileName = `${prefix}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.${ext}`;
   const absolute = path.join(dir, fileName);
   fs.writeFileSync(absolute, Buffer.from(match[2], 'base64'));
-  return path.relative(ROOT, absolute).replace(/\\/g, '/');
+  return path.relative(DATA_DIR, absolute).replace(/\\/g, '/');
 }
 
+// Stored paths are relative to DATA_DIR (uploads, published reports — on Fly
+// that's the /data volume, outside the app dir) or to ROOT (bundled assets
+// such as report_assets/). Locally both are the same folder.
 function absoluteAssetPath(relativePath) {
   if (!relativePath) return '';
-  const full = path.resolve(ROOT, relativePath);
-  return full.startsWith(ROOT) ? full : '';
+  for (const base of [DATA_DIR, ROOT]) {
+    const full = path.resolve(base, relativePath);
+    if (full.startsWith(base + path.sep) && fs.existsSync(full)) return full;
+  }
+  return '';
 }
 
 // ── Minimal dependency-free .xlsx reader ──
@@ -1943,6 +3123,101 @@ function parseSheetRows(xml, sharedStrings) {
 // { headers: [...], rows: [[...], ...] } — rows are the sheet's data rows,
 // aligned by column index to `headers` (the first non-empty row is treated
 // as the header row).
+// ── Minimal dependency-free .xlsx writer (staff template and Excel export) ──
+// Bulk Import template columns: [header, form field, required]. Order matters:
+// the template's dropdowns are attached by column position.
+const STAFF_IMPORT_COLUMNS = [
+  ['Staff Type', 'staffType', true], ['Title', 'title', false], ['Surname', 'surname', false],
+  ['First Name', 'firstName', true], ['Other Names', 'otherNames', false], ['Gender', 'gender', false],
+  ['Phone', 'phone', false], ['Email', 'email', true], ['Designation', 'designation', false],
+  ['Staff ID', 'id', false], ['Date of Birth (dd-mm-YYYY)', 'dob', false], ['Religion', 'religion', false],
+  ['Blood Group', 'bloodGroup', false], ['Genotype', 'genotype', false], ['Nationality', 'nationality', false],
+  ['State of Origin', 'stateOfOrigin', false], ['LGA of Origin', 'lga', false], ['Town of Origin', 'town', false],
+  ['Permanent Address', 'permanentAddress', false], ['Residential Address', 'address', false],
+  ['Qualifications', 'qualifications', false], ['Department', 'department', false], ['Area of Work', 'areaOfWork', false],
+  ['Teacher Type', 'teacherType', false], ['Class (Class Teachers)', 'classCode', false],
+  ['Date of Appointment (dd-mm-YYYY)', 'dateOfAppointment', false], ['Date of Starting (dd-mm-YYYY)', 'dateStarted', false],
+  ['Next of Kin Name', 'nokName', false], ['Next of Kin Relationship', 'nokRelationship', false], ['Next of Kin Phone', 'nokPhone', false],
+];
+
+// A spreadsheet date cell (Excel serial number, dd-mm-yyyy or yyyy-mm-dd) → yyyy-mm-dd
+function spreadsheetDate(raw) {
+  const text = cleanText(raw);
+  if (!text) return '';
+  if (/^\d+(\.\d+)?$/.test(text) && Number(text) > 59 && Number(text) < 80000) {
+    return new Date(Math.round((Number(text) - 25569) * 86400000)).toISOString().slice(0, 10);
+  }
+  let m = text.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})$/);
+  if (m) return `${m[3]}-${m[2].padStart(2, '0')}-${m[1].padStart(2, '0')}`;
+  m = text.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+  if (m) return `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}`;
+  return text;
+}
+
+function zipBuffers(files) {
+  const locals = [];
+  const centrals = [];
+  let offset = 0;
+  for (const [name, content] of files) {
+    const data = Buffer.from(content, 'utf8');
+    const packed = zlib.deflateRawSync(data);
+    const nameBuf = Buffer.from(name, 'utf8');
+    const crc = zlib.crc32(data);
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0); local.writeUInt16LE(20, 4); local.writeUInt16LE(0x0800, 6); local.writeUInt16LE(8, 8);
+    local.writeUInt32LE(crc, 14); local.writeUInt32LE(packed.length, 18); local.writeUInt32LE(data.length, 22);
+    local.writeUInt16LE(nameBuf.length, 26);
+    locals.push(local, nameBuf, packed);
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50, 0); central.writeUInt16LE(20, 4); central.writeUInt16LE(20, 6); central.writeUInt16LE(0x0800, 8);
+    central.writeUInt16LE(8, 10); central.writeUInt32LE(crc, 16); central.writeUInt32LE(packed.length, 20);
+    central.writeUInt32LE(data.length, 24); central.writeUInt16LE(nameBuf.length, 28); central.writeUInt32LE(offset, 42);
+    centrals.push(central, nameBuf);
+    offset += 30 + nameBuf.length + packed.length;
+  }
+  const centralBuf = Buffer.concat(centrals);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0); end.writeUInt16LE(files.length, 8); end.writeUInt16LE(files.length, 10);
+  end.writeUInt32LE(centralBuf.length, 12); end.writeUInt32LE(offset, 16);
+  return Buffer.concat([...locals, centralBuf, end]);
+}
+
+// One-sheet workbook. options.required marks header cells yellow (compulsory);
+// options.lists = { columnIndex: [choices] } adds dropdowns to that column.
+function xlsxWorkbook(sheetName, headers, rows, options = {}) {
+  const esc = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '');
+  const colName = i => (i >= 26 ? String.fromCharCode(64 + Math.floor(i / 26)) : '') + String.fromCharCode(65 + (i % 26));
+  const required = options.required || [];
+  const header = headers.map((label, i) => `<c r="${colName(i)}1" t="inlineStr" s="${required[i] ? 1 : 2}"><is><t>${esc(label)}</t></is></c>`).join('');
+  const body = rows.map((row, r) => `<row r="${r + 2}">${row.map((v, i) => (v === '' || v == null ? '' : `<c r="${colName(i)}${r + 2}" t="inlineStr"><is><t xml:space="preserve">${esc(v)}</t></is></c>`)).join('')}</row>`).join('');
+  const lastRow = Math.max(rows.length + 1, (options.blankRows || 0) + 1);
+  const validations = Object.entries(options.lists || {}).map(([i, choices]) =>
+    `<dataValidation type="list" allowBlank="1" showErrorMessage="1" sqref="${colName(Number(i))}2:${colName(Number(i))}${lastRow}"><formula1>"${esc(choices.join(','))}"</formula1></dataValidation>`).join('');
+  const widths = headers.map((label, i) => {
+    const longest = Math.max(String(label).length, ...rows.slice(0, 200).map(row => String(row[i] ?? '').length));
+    return `<col min="${i + 1}" max="${i + 1}" width="${Math.min(60, Math.max(12, longest + 3))}" customWidth="1"/>`;
+  }).join('');
+  const sheet = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews><cols>${widths}</cols><sheetData><row r="1" ht="30" customHeight="1">${header}</row>${body}</sheetData>${validations ? `<dataValidations count="${Object.keys(options.lists).length}">${validations}</dataValidations>` : ''}</worksheet>`;
+  const styles = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+<fonts count="3"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><color rgb="FF000000"/><name val="Calibri"/></font><font><b/><sz val="11"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font></fonts>
+<fills count="4"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FFFFFF00"/><bgColor indexed="64"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FF1F497D"/><bgColor indexed="64"/></patternFill></fill></fills>
+<borders count="2"><border/><border><left style="thin"><color rgb="FFBFBFBF"/></left><right style="thin"><color rgb="FFBFBFBF"/></right><top style="thin"><color rgb="FFBFBFBF"/></top><bottom style="thin"><color rgb="FFBFBFBF"/></bottom></border></borders>
+<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
+<cellXfs count="3"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment wrapText="1" vertical="center"/></xf><xf numFmtId="0" fontId="2" fillId="3" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment wrapText="1" vertical="center"/></xf></cellXfs>
+</styleSheet>`;
+  return zipBuffers([
+    ['[Content_Types].xml', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>'],
+    ['_rels/.rels', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>'],
+    ['xl/workbook.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="${esc(sheetName)}" sheetId="1" r:id="rId1"/></sheets></workbook>`],
+    ['xl/_rels/workbook.xml.rels', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>'],
+    ['xl/worksheets/sheet1.xml', sheet],
+    ['xl/styles.xml', styles],
+  ]);
+}
+
 function parseXlsxFirstSheet(buffer) {
   const rels = readZipEntries(buffer, ['xl/workbook.xml', 'xl/_rels/workbook.xml.rels']);
   const workbookXml = rels.get('xl/workbook.xml')?.toString('utf8') || '';
@@ -1998,29 +3273,16 @@ function sessionHeadingLabel(sessionLabel) {
   return String(sessionLabel || '').trim().replace(/\s*\/\s*/g, '-').toUpperCase();
 }
 
-function reportHeading(academic, examType) {
-  const term = termHeadingLabel(academic.termLabel);
-  const session = sessionHeadingLabel(academic.sessionLabel);
-  const exam = examType === 'Mid-Term Exam' ? 'MID TERM REPORT' : 'FINAL REPORT';
-  return `${term}, ${session} (${exam})`;
-}
-
-function performanceGrade(avg) {
-  if (avg >= 80) return 'A (Excellent)';
-  if (avg >= 70) return 'B (Very Good)';
-  if (avg >= 50) return 'C (Good)';
-  if (avg >= 40) return 'D (Fair)';
-  return 'F (Needs Support)';
-}
-
 function classReportRows(classCode, examType, studentId) {
-  return all(
+  const rows = all(
     `SELECT
        rb.id AS batchId,
        rb.vetted_at AS vettedAt,
+       rb.subject_id AS subjectId,
        s.name AS subjectName,
        u.name AS teacherName,
        u.signature_path AS teacherSignaturePath,
+       u.role AS teacherRole,
        re.ca_score AS ca,
        re.exam_score AS exam,
        re.total_score AS total,
@@ -2039,6 +3301,7 @@ function classReportRows(classCode, examType, studentId) {
     examType,
     studentId
   ).map(row => ({ ...row, isAbsent: !!row.isAbsent }));
+  return sortSubjectsForClass(classCode, rows);
 }
 
 function classBatches(classCode, examType) {
@@ -2096,9 +3359,26 @@ function adminGradebook(classCode, examType) {
     });
   });
 
+  // The class's own subjects (Academics → Class Subjects) with no scores yet
+  // are listed too (batchId null) so the admin can enter them. Only that
+  // class's subjects — never every subject in the school.
+  const classSubjects = all(
+    `SELECT DISTINCT s.id, s.name, s.code FROM class_subjects cs
+     JOIN subjects s ON s.id = cs.subject_id WHERE cs.class_code = ? ORDER BY s.name`,
+    classCode
+  );
+  classSubjects.forEach(sub => {
+    if (seenSubjects.has(sub.id)) return;
+    seenSubjects.add(sub.id);
+    subjects.push({ id: sub.id, name: sub.name, code: sub.code, teacherName: '', batchId: null, vettedAt: null });
+  });
+  subjects.sort((a, b) => a.name.localeCompare(b.name));
+  const orderedSubjects = sortSubjectsForClass(classCode, subjects, subject => subject.name);
+  subjects.splice(0, subjects.length, ...orderedSubjects);
+
   const students = all(
     `SELECT st.id, st.name, st.initials, st.class_code AS classCode, st.class_arm_id AS classArmId,
-            COALESCE(u.active, 1) AS active
+            st.photo_path AS photoPath, COALESCE(u.active, 1) AS active
      FROM students st
      LEFT JOIN users u ON u.id = st.id
      WHERE st.class_code = ?
@@ -2107,7 +3387,7 @@ function adminGradebook(classCode, examType) {
   ).map(student => ({ ...student, active: !!student.active }));
 
   const scoreMatrix = {};
-  subjects.forEach(subject => {
+  subjects.filter(subject => subject.batchId).forEach(subject => {
     all(
       `SELECT student_id AS studentId, ca_score AS ca,
               exam_score AS ex, total_score AS tot,
@@ -2133,6 +3413,39 @@ function adminGradebook(classCode, examType) {
 // A student must only ever be able to see PUBLISHED results (a row exists in
 // report_publications for their id/class/exam/term) - never a teacher's
 // in-progress result_batches / result_entries directly.
+
+// The admin can enter scores for any subject. Scores live in a batch tied to
+// a teacher assignment: the subject's assigned teacher if there is one (so the
+// teacher sees the same scores), otherwise an internal assignment owned by
+// the admin (hidden from staff lists, never used as "Form Teacher").
+function batchForAdminEntry(academic, classCode, subjectId, examType, adminId) {
+  const existing = one(
+    'SELECT id FROM result_batches WHERE academic_id = ? AND class_code = ? AND subject_id = ? AND exam_type = ? ORDER BY id LIMIT 1',
+    academic.id, classCode, subjectId, examType
+  );
+  if (existing) return existing.id;
+  let assignment = one(
+    `SELECT ta.id, ta.teacher_id AS teacherId FROM teacher_assignments ta JOIN users u ON u.id = ta.teacher_id
+     WHERE ta.class_code = ? AND ta.subject_id = ? AND u.role = 'teacher'
+     ORDER BY CASE ta.teacher_type WHEN 'subject_teacher' THEN 0 ELSE 1 END, ta.id LIMIT 1`,
+    classCode, subjectId
+  );
+  if (!assignment) {
+    assignment = one('SELECT id, teacher_id AS teacherId FROM teacher_assignments WHERE teacher_id = ? AND class_code = ? AND subject_id = ?', adminId, classCode, subjectId);
+    if (!assignment) {
+      const inserted = run(
+        "INSERT INTO teacher_assignments (teacher_id, teacher_type, class_code, subject_id) VALUES (?, 'subject_teacher', ?, ?)",
+        adminId, classCode, subjectId
+      );
+      assignment = { id: Number(inserted.lastInsertRowid), teacherId: adminId };
+    }
+  }
+  const inserted = run(
+    'INSERT INTO result_batches (academic_id, assignment_id, teacher_id, class_code, subject_id, exam_type, saved_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    academic.id, assignment.id, assignment.teacherId, classCode, subjectId, examType, new Date().toISOString()
+  );
+  return Number(inserted.lastInsertRowid);
+}
 
 function maxScoreForExamType(examType) {
   return examType === 'Final Exam' ? 100 : 40;
@@ -2238,601 +3551,20 @@ function rankOf(standings, studentId) {
   return { position: idx + 1, classSize: standings.length, avgPct: standings[idx].avgPct };
 }
 
-function adminBatchReview(batchId) {
-  const batch = one(
-    `SELECT
-       rb.id,
-       rb.class_code AS classCode,
-       c.label AS classLabel,
-       rb.exam_type AS examType,
-       rb.saved_at AS savedAtIso,
-       rb.vetted_at AS vettedAtIso,
-       rb.vetted_by AS vettedBy,
-       s.name AS subjectName,
-       u.name AS teacherName
-     FROM result_batches rb
-     JOIN classes c ON c.code = rb.class_code
-     JOIN subjects s ON s.id = rb.subject_id
-     JOIN users u ON u.id = rb.teacher_id
-     WHERE rb.id = ?
-       AND rb.academic_id = (SELECT id FROM academic_terms WHERE is_active = 1)`,
-    Number(batchId)
-  );
-  if (!batch) return null;
-  const entries = all(
-    `SELECT
-       st.id AS studentId,
-       st.name AS studentName,
-       st.gender,
-       re.ca_score AS ca,
-       re.exam_score AS exam,
-       re.total_score AS total
-     FROM result_entries re
-     JOIN students st ON st.id = re.student_id
-     WHERE re.batch_id = ?
-     ORDER BY st.name`,
-    Number(batchId)
-  );
-  return {
-    ...batch,
-    savedAt: formatSavedAt(batch.savedAtIso),
-    vettedAt: batch.vettedAtIso ? formatSavedAt(batch.vettedAtIso) : '',
-    entries,
-    entryCount: entries.length,
-  };
-}
-
 async function embedImageIfPresent(pdfDoc, relativePath) {
   const full = absoluteAssetPath(relativePath);
   if (!full || !fs.existsSync(full)) return null;
-  const bytes = fs.readFileSync(full);
+  // Copy into a standalone array: Node keeps small files inside a shared
+  // buffer pool, and pdf-lib reads from the start of that pool rather than
+  // the file's own offset ("SOI not found in JPEG" for small photos).
+  const bytes = new Uint8Array(fs.readFileSync(full));
   if (full.toLowerCase().endsWith('.png')) return pdfDoc.embedPng(bytes);
   return pdfDoc.embedJpg(bytes);
 }
 
-function text(page, value, x, y, size, font, options = {}) {
-  page.drawText(String(value ?? ''), {
-    x,
-    y,
-    size,
-    font,
-    color: options.color,
-    maxWidth: options.maxWidth,
-  });
-}
-
-function line(page, x1, y1, x2, y2, color, width = 0.6) {
-  page.drawLine({ start: { x: x1, y: y1 }, end: { x: x2, y: y2 }, thickness: width, color });
-}
-
-function textWidth(font, value, size) {
-  return font.widthOfTextAtSize(String(value ?? ''), size);
-}
-
-function trimToFit(font, value, size, width) {
-  let out = String(value ?? '').replace(/\s+/g, ' ').trim();
-  if (!out || textWidth(font, out, size) <= width) return out;
-  while (out.length > 3 && textWidth(font, `${out}...`, size) > width) {
-    out = out.slice(0, -1).trimEnd();
-  }
-  return `${out}...`;
-}
-
-function drawFittedText(page, value, x, y, width, size, font, color, options = {}) {
-  const out = trimToFit(font, value, size, width);
-  const actualWidth = textWidth(font, out, size);
-  const align = options.align || 'left';
-  const tx = align === 'center' ? x + Math.max(0, (width - actualWidth) / 2) : align === 'right' ? x + Math.max(0, width - actualWidth) : x;
-  text(page, out, tx, y, size, font, { color });
-}
-
-function drawCenteredText(page, value, centerX, y, size, font, color) {
-  const width = textWidth(font, value, size);
-  text(page, value, centerX - (width / 2), y, size, font, { color });
-}
-
-function drawUnderlinedText(page, value, x, y, size, font, color, ruleColor = color) {
-  text(page, value, x, y, size, font, { color });
-  line(page, x, y - 2, x + textWidth(font, value, size), y - 2, ruleColor, 0.7);
-}
-
-function drawCell(page, { x, top, width, height, fill, border, borderWidth = 0.45 }) {
-  page.drawRectangle({
-    x,
-    y: top - height,
-    width,
-    height,
-    color: fill,
-    borderColor: border,
-    borderWidth,
-  });
-}
-
-function drawCellText(page, value, x, top, width, height, size, font, color, align = 'left') {
-  const pad = 5;
-  drawFittedText(page, value, x + pad, top - height + ((height - size) / 2) + 2.5, width - (pad * 2), size, font, color, { align });
-}
-
-function normaliseGender(gender) {
-  const raw = String(gender || '').trim().toLowerCase();
-  if (raw === 'f' || raw === 'female') return 'FEMALE';
-  if (raw === 'm' || raw === 'male') return 'MALE';
-  return raw ? raw.toUpperCase() : '';
-}
-
-function reportScoreColumns(examType) {
-  if (examType === 'Mid-Term Exam') return ['CA (40)'];
-  return ['CA (30)', 'Examination (70)'];
-}
-
-function drawSkillTable(page, skills, ratings, x, top, width, rowH, fonts, colors, options = {}) {
-  const firstCol = Math.round(width * 0.63);
-  const secondCol = width - firstCol;
-  const rows = options.rows ?? skills.length;
-  const start = options.start ?? 0;
-  let currentTop = top;
-
-  if (options.header !== false) {
-    drawCell(page, { x, top: currentTop, width: firstCol, height: rowH, fill: colors.blue, border: colors.grid });
-    drawCell(page, { x: x + firstCol, top: currentTop, width: secondCol, height: rowH, fill: colors.blue, border: colors.grid });
-    drawCellText(page, 'Skill', x, currentTop, firstCol, rowH, 10, fonts.bold, colors.white, 'center');
-    drawCellText(page, 'Rating', x + firstCol, currentTop, secondCol, rowH, 10, fonts.bold, colors.white, 'center');
-    currentTop -= rowH;
-  }
-
-  skills.slice(start, start + rows).forEach(([key, , label], i) => {
-    const fill = i % 2 === 0 ? colors.skillStripe : colors.white;
-    drawCell(page, { x, top: currentTop, width: firstCol, height: rowH, fill, border: colors.grid });
-    drawCell(page, { x: x + firstCol, top: currentTop, width: secondCol, height: rowH, fill, border: colors.grid });
-    drawCellText(page, label, x, currentTop, firstCol, rowH, 9.5, fonts.regular, colors.black);
-    drawCellText(page, ratings?.[key] ?? '-', x + firstCol, currentTop, secondCol, rowH, 9.5, fonts.bold, colors.blue, 'center');
-    currentTop -= rowH;
-  });
-
-  return currentTop;
-}
-
-async function drawReportHeader(page, pdfDoc, fonts, colors, reportTitle) {
-  const logo = await embedImageIfPresent(pdfDoc, 'report_assets/school-logo.png');
-  const coat = await embedImageIfPresent(pdfDoc, 'report_assets/coat-of-arms.png');
-  if (logo) page.drawImage(logo, { x: 36, y: 710, width: 82, height: 54 });
-  if (coat) page.drawImage(coat, { x: 482, y: 710, width: 54, height: 54 });
-
-  drawCenteredText(page, 'UNIQUE CHILDREN SCHOOL', 306, 742, 16, fonts.bold, colors.blue);
-  drawCenteredText(page, 'Block 12, Plot 350 Norus Close, Omole Estate Phase 1', 306, 722, 8.5, fonts.regular, colors.black);
-  drawCenteredText(page, 'Website: uniquegroupofschools.com | Phone: 08034106866', 306, 710, 8.5, fonts.regular, colors.black);
-  drawCenteredText(page, 'Email: info@uniquegroupofschools.com', 306, 698, 8.5, fonts.regular, colors.black);
-  drawCenteredText(page, 'Motto: -', 306, 686, 8.2, fonts.italic, colors.black);
-  line(page, 35, 675, 577, 675, colors.blue, 0.7);
-  drawCenteredText(page, reportTitle, 306, 646, 10.5, fonts.bold, colors.black);
-  line(page, 214, 643, 398, 643, colors.black, 0.6);
-}
-
-async function drawStudentInfo(page, pdfDoc, student, rows, totals, average, colors, fonts, metrics) {
-  const x = 36;
-  const top = 626;
-  const rowH = 17.5;
-  const labelW = 63;
-  const valueW = 148;
-  const photoW = 78;
-  const rightLabelW = 124;
-  const rightValueW = 87;
-  const classSize = String(one('SELECT COUNT(*) AS count FROM students WHERE class_code = ?', student.class_code).count);
-  const maxScore = rows.length * 100;
-  const infoRows = [
-    ['Name:', student.name.toUpperCase(), 'Performance Grade:', performanceGrade(average)],
-    ['Reg. No:', student.id, 'Class Size:', classSize],
-    ['Gender:', normaliseGender(student.gender), 'No. of Subjects:', String(rows.length)],
-    ['Age:', valueFromMeta(`student_age_${student.id}`, ''), 'Student Total Score:', `${totals.totalScore} / ${maxScore}`],
-    ['DOB:', valueFromMeta(`student_dob_${student.id}`, ''), 'Student Average(%):', `${average}%`],
-    ['Class:', student.classLabel, '', ''],
-  ];
-  const photoX = x + labelW + valueW;
-  const rightX = photoX + photoW;
-
-  infoRows.forEach((row, i) => {
-    const rowTop = top - (i * rowH);
-    drawCell(page, { x, top: rowTop, width: labelW, height: rowH, fill: colors.infoLabel, border: colors.grid });
-    drawCell(page, { x: x + labelW, top: rowTop, width: valueW, height: rowH, fill: colors.infoValue, border: colors.grid });
-    drawCellText(page, row[0], x, rowTop, labelW, rowH, 8.8, fonts.bold, colors.black);
-    drawCellText(page, row[1], x + labelW, rowTop, valueW, rowH, 8.8, i === 0 ? fonts.bold : fonts.regular, colors.black);
-
-    if (i < 5) {
-      drawCell(page, { x: rightX, top: rowTop, width: rightLabelW, height: rowH, fill: colors.infoLabel, border: colors.grid });
-      drawCell(page, { x: rightX + rightLabelW, top: rowTop, width: rightValueW, height: rowH, fill: colors.infoValue, border: colors.grid });
-      drawCellText(page, row[2], rightX, rowTop, rightLabelW, rowH, 8.8, fonts.bold, colors.black);
-      drawCellText(page, row[3], rightX + rightLabelW, rowTop, rightValueW, rowH, 8.8, i === 0 ? fonts.bold : fonts.regular, colors.black);
-    } else {
-      drawCell(page, { x: photoX, top: rowTop, width: photoW + rightLabelW + rightValueW, height: rowH, fill: colors.white, border: colors.grid });
-    }
-  });
-
-  drawCell(page, { x: photoX, top, width: photoW, height: rowH * 5, fill: colors.white, border: colors.grid });
-  const photo = await embedImageIfPresent(pdfDoc, student.photo_path) || await embedImageIfPresent(pdfDoc, 'report_assets/student-placeholder.png');
-  if (photo) page.drawImage(photo, { x: photoX + 10, y: top - (rowH * 5) + 12, width: 58, height: 59 });
-
-  return metrics;
-}
-
-function drawAcademicTable(page, rows, examType, fonts, colors) {
-  const x = 36;
-  const top = 477;
-  const rowH = 15.6;
-  const widths = [206, 98, 98, 98];
-  const headers = ['Subject', ...reportScoreColumns(examType), 'Total Score (100)'];
-  let cursorX = x;
-
-  drawUnderlinedText(page, 'Academic Performance', x, 502, 11.5, fonts.bold, colors.black);
-  headers.forEach((header, i) => {
-    drawCell(page, { x: cursorX, top, width: widths[i], height: 21, fill: colors.blue, border: colors.grid });
-    drawCellText(page, header, cursorX, top, widths[i], 21, i === 0 ? 9.4 : 8.3, fonts.bold, colors.white, 'center');
-    cursorX += widths[i];
-  });
-
-  rows.slice(0, 18).forEach((row, i) => {
-    const rowTop = top - 21 - (i * rowH);
-    const fill = i % 2 === 0 ? colors.academicStripe : colors.white;
-    const values = [
-      row.subjectName,
-      row.ca ?? '-',
-      row.exam ?? '-',
-      row.total ?? '-',
-    ];
-    let cellX = x;
-    values.forEach((value, col) => {
-      drawCell(page, { x: cellX, top: rowTop, width: widths[col], height: rowH, fill, border: colors.grid, borderWidth: 0.35 });
-      const isTotal = col === 3;
-      const scoreColor = isTotal && Number(value) >= 70 ? colors.green : colors.black;
-      drawCellText(page, value, cellX, rowTop, widths[col], rowH, 8.5, isTotal ? fonts.bold : fonts.regular, scoreColor, col === 0 ? 'left' : 'center');
-      cellX += widths[col];
-    });
-  });
-}
-
-function drawAttendance(page, student, schoolDays, present, absent, fonts, colors) {
-  const x = 36;
-  const top = 438;
-  const rowH = 16.5;
-  const widths = [316, 184];
-  const rows = [
-    ['No. of School Days:', schoolDays],
-    ['No. of Days Present:', present],
-    ['No. of Days Absent:', absent],
-    ['% Attendance:', `${student.att || 0}%`],
-  ];
-
-  drawUnderlinedText(page, 'Attendance Report', x, 457, 11.5, fonts.bold, colors.black);
-  rows.forEach((row, i) => {
-    const rowTop = top - (i * rowH);
-    const fill = i % 2 === 0 ? colors.attendanceStripe : colors.white;
-    drawCell(page, { x, top: rowTop, width: widths[0], height: rowH, fill, border: colors.grid });
-    drawCell(page, { x: x + widths[0], top: rowTop, width: widths[1], height: rowH, fill: colors.white, border: colors.grid });
-    drawCellText(page, row[0], x, rowTop, widths[0], rowH, 9.3, fonts.bold, colors.black);
-    drawCellText(page, row[1], x + widths[0], rowTop, widths[1], rowH, 9.3, i === 3 ? fonts.bold : fonts.regular, i === 3 ? colors.green : colors.black, 'center');
-  });
-}
-
-function drawGradingScale(page, fonts, colors) {
-  const x = 36;
-  const top = 322;
-  const width = 500;
-  const rowH = 26;
-  const labels = [
-    '70-100: 5 Grade\nPoints',
-    '60-69: 4 Grade\nPoints',
-    '50-59: 3 Grade\nPoints',
-    '45-49: 2 Grade\nPoints',
-    '40-44: 1 Grade\nPoint',
-    '0-39: 0 Grade\nPoints',
-  ];
-  const cellW = width / labels.length;
-
-  drawUnderlinedText(page, 'Grading Scale', x, 345, 11.5, fonts.bold, colors.black);
-  labels.forEach((label, i) => {
-    const cellX = x + (i * cellW);
-    drawCell(page, { x: cellX, top, width: cellW, height: rowH, fill: colors.gradeFill, border: colors.grid });
-    const [line1, line2] = label.split('\n');
-    drawFittedText(page, line1, cellX + 4, top - 10.5, cellW - 8, 7.8, i === 0 ? fonts.bold : fonts.regular, colors.black, { align: 'center' });
-    drawFittedText(page, line2, cellX + 4, top - 20.5, cellW - 8, 7.8, i === 0 ? fonts.bold : fonts.regular, colors.black, { align: 'center' });
-  });
-}
-
-function drawComments(page, formTeacher, fonts, colors) {
-  const x = 36;
-  const top = 267;
-  const width = 500;
-  const rowH = 34;
-  const teacherComment = valueFromMeta('teacher_comment_default', 'Well done! Your result is remarkable. Do not relent in your efforts.');
-  const headComment = valueFromMeta('head_comment_default', 'Great work! Your diligence in your academics is impressive.');
-  const headName = valueFromMeta('head_of_school_name', 'James Idoko Ajah');
-
-  drawUnderlinedText(page, 'Comments', x, 287, 11.5, fonts.bold, colors.black);
-  drawCell(page, { x, top, width, height: rowH, fill: colors.commentCream, border: colors.grid });
-  text(page, "Form Teacher's Comment:", x + 7, top - 14, 9.2, fonts.bold, { color: colors.black });
-  drawFittedText(page, teacherComment, x + 142, top - 14, width - 150, 9.2, fonts.italic, colors.black);
-  text(page, `Form Teacher: ${formTeacher.teacherName || ''}`, x + 7, top - 29, 9.2, fonts.regular, { color: colors.black });
-
-  const secondTop = top - rowH;
-  drawCell(page, { x, top: secondTop, width, height: rowH, fill: colors.commentGreen, border: colors.grid });
-  text(page, 'Head of School Comment:', x + 7, secondTop - 14, 9.2, fonts.bold, { color: colors.black });
-  drawFittedText(page, headComment, x + 140, secondTop - 14, width - 148, 9.2, fonts.italic, colors.black);
-  text(page, `Head of School: ${headName}`, x + 7, secondTop - 29, 9.2, fonts.regular, { color: colors.black });
-}
-
-function drawWordCell(page, {
-  x,
-  top,
-  width,
-  height,
-  value = '',
-  fill,
-  border,
-  borderWidth = 0.35,
-  font,
-  size = 8,
-  color,
-  align = 'left',
-  pad = 4,
-  lineHeight = size + 2,
-}) {
-  drawCell(page, { x, top, width, height, fill, border, borderWidth });
-  const rawLines = String(value ?? '').split('\n');
-  const lines = rawLines.length ? rawLines : [''];
-  const totalHeight = lines.length * lineHeight;
-  let y = top - ((height - totalHeight) / 2) - size + 1;
-  lines.forEach(lineText => {
-    drawFittedText(page, lineText, x + pad, y, width - (pad * 2), size, font, color, { align });
-    y -= lineHeight;
-  });
-}
-
-async function drawWordHeader(page, pdfDoc, fonts, colors) {
-  const x = 36;
-  const top = 756;
-  const height = 58;
-  const widths = [70, 400, 70];
-  const logo = await embedImageIfPresent(pdfDoc, 'report_assets/school-logo.png');
-  const coat = await embedImageIfPresent(pdfDoc, 'report_assets/coat-of-arms.png');
-
-  drawWordCell(page, { x, top, width: widths[0], height, fill: colors.white, border: colors.grid, font: fonts.regular, color: colors.black });
-  drawWordCell(page, { x: x + widths[0], top, width: widths[1], height, fill: colors.white, border: colors.grid, font: fonts.regular, color: colors.black });
-  drawWordCell(page, { x: x + widths[0] + widths[1], top, width: widths[2], height, fill: colors.white, border: colors.grid, font: fonts.regular, color: colors.black });
-
-  if (logo) page.drawImage(logo, { x: x + 4, y: top - 47, width: 62, height: 41 });
-  if (coat) page.drawImage(coat, { x: x + widths[0] + widths[1] + 13, y: top - 52, width: 44, height: 44 });
-
-  const centerX = x + widths[0] + (widths[1] / 2);
-  drawCenteredText(page, 'UNIQUE CHILDREN SCHOOL', centerX, top - 15, 15, fonts.bold, colors.blue);
-  drawCenteredText(page, 'BLOCK 12, PLOT 350 NORUS CLOSE, OMOLE ESTATE PHASE 1', centerX, top - 28, 7.3, fonts.regular, colors.black);
-  drawCenteredText(page, 'Website : uniquegroupofschools.com     Phone : 08034106866', centerX, top - 39, 7.2, fonts.regular, colors.black);
-  drawCenteredText(page, 'Email: info@uniquegroupofschools.com', centerX, top - 49, 7.2, fonts.regular, colors.black);
-  drawCenteredText(page, 'Motto: -', centerX, top - 57, 6.8, fonts.italic, colors.black);
-}
-
-async function drawWordStudentInfo(page, pdfDoc, student, rows, totalScore, average, subjectMax, fonts, colors) {
-  const x = 36;
-  const top = 646;
-  const widths = [130, 80, 330];
-  const rowH = 17;
-  const classSize = String(one('SELECT COUNT(*) AS count FROM students WHERE class_code = ?', student.class_code).count);
-  const maxScore = rows.length * subjectMax;
-  const infoRows = [
-    [`Name: ${student.name.toUpperCase()}`, `Performance Grade: ${performanceGrade(average)}`],
-    [`Reg. No:${student.id}`, `Class Size: ${classSize}`],
-    [`Gender: ${normaliseGender(student.gender)}`, `No. of Subjects: ${rows.length}`],
-    [`Age: ${valueFromMeta(`student_age_${student.id}`, '')}`, `Student Total Score: ${totalScore}        ${maxScore}`],
-    [`DOB: ${valueFromMeta(`student_dob_${student.id}`, '')}`, `Student Average(%): ${average}%`],
-    [`Class: ${student.classLabel}`, ''],
-  ];
-  infoRows.forEach((row, i) => {
-    const rowTop = top - (i * rowH);
-    drawWordCell(page, { x, top: rowTop, width: widths[0], height: rowH, value: row[0], fill: colors.white, border: colors.grid, font: fonts.bold, size: 8.2, color: colors.black, pad: 4 });
-    drawWordCell(page, { x: x + widths[0] + widths[1], top: rowTop, width: widths[2], height: rowH, value: row[1], fill: colors.white, border: colors.grid, font: fonts.bold, size: 8.2, color: colors.black, pad: 4 });
-  });
-
-  drawCell(page, { x: x + widths[0], top, width: widths[1], height: rowH * 6, fill: colors.white, border: colors.grid, borderWidth: 0.35 });
-  const photo = await embedImageIfPresent(pdfDoc, student.photo_path) || await embedImageIfPresent(pdfDoc, 'report_assets/student-placeholder.png');
-  if (photo) {
-    const photoX = x + widths[0];
-    const photoWidth = widths[1];
-    const photoSize = 52;
-    page.drawImage(photo, {
-      x: photoX + ((photoWidth - photoSize) / 2),
-      y: top - 75,
-      width: photoSize,
-      height: photoSize,
-    });
-  }
-}
-
-function reportSubjectRows(rows) {
-  const out = rows.slice(0, 18).map(row => ({
-    subject: row.subjectName,
-    ca: row.isAbsent ? 'ABS' : row.ca ?? '-',
-    exam: row.isAbsent ? 'ABS' : row.exam ?? '-',
-    total: row.isAbsent ? 'ABS' : row.total ?? '-',
-  }));
-  while (out.length < 18) out.push({ subject: '', ca: '', exam: '', total: '' });
-  return out;
-}
-
-function drawWordMainTable(page, rows, examType, skillRating, attendance, fonts, colors) {
-  const x = 36;
-  const top = 530;
-  const isFinalExam = examType === 'Final Exam';
-  const widths = isFinalExam ? [115, 55, 55, 60, 170, 85] : [115, 55, 60, 170, 140];
-  const rowH = 14.75;
-  const scoreHeaders = reportScoreColumns(examType).map(label => label.replace(/\s+\(/, '\n('));
-  const headers = ['Subject', ...scoreHeaders, `Total Score\n(${maxScoreForExamType(examType)})`, 'Affective / Psychomotor Skills', 'Rating'];
-  const totalColumn = isFinalExam ? 3 : 2;
-  const skillColumn = isFinalExam ? 4 : 3;
-  const subjectRows = reportSubjectRows(rows);
-  const affective = AFFECTIVE_SKILLS.map(([key, , label]) => ({ key, label, rating: skillRating?.affective?.[key] ?? '-' }));
-  const psychomotor = PSYCHOMOTOR_SKILLS.map(([key, , label]) => ({ key, label, rating: skillRating?.psychomotor?.[key] ?? '-' }));
-  const attendanceRows = [
-    ['No. of School Days :', attendance.schoolDays],
-    ['No. of Days Present :', attendance.present],
-    ['No. of Days Absent :', attendance.absent],
-    ['% Attendance :', `${attendance.percent}%`],
-  ];
-
-  let cursorX = x;
-  headers.forEach((header, i) => {
-    drawWordCell(page, {
-      x: cursorX,
-      top,
-      width: widths[i],
-      height: rowH,
-      value: header,
-      fill: colors.headerGrey,
-      border: colors.grid,
-      font: fonts.bold,
-      size: i >= 1 && i <= (isFinalExam ? 3 : 2) ? 5.4 : i === 0 ? 8 : 6.8,
-      color: colors.black,
-      align: 'center',
-      pad: 3,
-      lineHeight: i >= 1 && i <= 3 ? 6 : 8,
-    });
-    cursorX += widths[i];
-  });
-
-  for (let i = 0; i < 24; i += 1) {
-    const rowTop = top - rowH - (i * rowH);
-    const subject = i < 18 ? subjectRows[i] : { subject: '', ca: '', exam: '', total: '' };
-    let cellX = x;
-    const scoreValues = isFinalExam
-      ? [subject.subject, subject.ca, subject.exam, subject.total]
-      : [subject.subject, subject.ca, subject.total];
-    scoreValues.forEach((value, col) => {
-      drawWordCell(page, {
-        x: cellX,
-        top: rowTop,
-        width: widths[col],
-        height: rowH,
-        value,
-        fill: colors.white,
-        border: colors.grid,
-        font: col === totalColumn ? fonts.bold : fonts.regular,
-        size: col === 0 ? 7.4 : 7.6,
-        color: colors.black,
-        align: col === 0 ? 'left' : 'center',
-        pad: 3,
-      });
-      cellX += widths[col];
-    });
-
-    const skillX = x + widths.slice(0, skillColumn).reduce((sum, width) => sum + width, 0);
-    const skillWidth = widths[skillColumn];
-    const ratingWidth = widths[skillColumn + 1];
-    if (i === 0) {
-      drawWordCell(page, { x: skillX, top: rowTop, width: skillWidth + ratingWidth, height: rowH, value: 'Affective Skills Rating   (Scale of 1-to-5)', fill: colors.sectionGrey, border: colors.grid, font: fonts.bold, size: 7.8, color: colors.black, align: 'left' });
-    } else if (i >= 1 && i <= 8) {
-      const row = affective[i - 1];
-      drawWordCell(page, { x: skillX, top: rowTop, width: skillWidth, height: rowH, value: row.label, fill: colors.white, border: colors.grid, font: fonts.regular, size: 7.8, color: colors.black, align: 'left' });
-      drawWordCell(page, { x: skillX + skillWidth, top: rowTop, width: ratingWidth, height: rowH, value: row.rating, fill: colors.white, border: colors.grid, font: fonts.regular, size: 7.8, color: colors.black, align: 'center' });
-    } else if (i === 9) {
-      drawWordCell(page, { x: skillX, top: rowTop, width: skillWidth + ratingWidth, height: rowH, value: 'Psychomotor Skills Rating   (Scale of  1-to-5)', fill: colors.sectionGrey, border: colors.grid, font: fonts.bold, size: 7.8, color: colors.black, align: 'left' });
-    } else if (i >= 10 && i <= 18) {
-      const row = psychomotor[i - 10];
-      drawWordCell(page, { x: skillX, top: rowTop, width: skillWidth, height: rowH, value: row.label, fill: colors.white, border: colors.grid, font: fonts.regular, size: 7.8, color: colors.black, align: 'left' });
-      drawWordCell(page, { x: skillX + skillWidth, top: rowTop, width: ratingWidth, height: rowH, value: row.rating, fill: colors.white, border: colors.grid, font: fonts.regular, size: 7.8, color: colors.black, align: 'center' });
-    } else if (i === 19) {
-      drawWordCell(page, { x: skillX, top: rowTop, width: skillWidth + ratingWidth, height: rowH, value: 'Attendance Report', fill: colors.sectionGrey, border: colors.grid, font: fonts.bold, size: 7.8, color: colors.black, align: 'left' });
-    } else {
-      const row = attendanceRows[i - 20];
-      drawWordCell(page, { x: skillX, top: rowTop, width: skillWidth, height: rowH, value: row?.[0] || '', fill: colors.white, border: colors.grid, font: fonts.regular, size: 7.8, color: colors.black, align: 'left' });
-      drawWordCell(page, { x: skillX + skillWidth, top: rowTop, width: ratingWidth, height: rowH, value: row?.[1] || '', fill: colors.white, border: colors.grid, font: fonts.regular, size: 7.8, color: colors.black, align: 'center' });
-    }
-  }
-}
-
-function drawWordGradeKey(page, fonts, colors) {
-  const x = 36;
-  const top = 136;
-  const height = 28;
-  const widths = [55, 80.8, 80.8, 80.8, 80.8, 80.8, 80.8];
-  const values = [
-    'Key to Grades',
-    '70-100:5 Grade Points.',
-    '60-69:4 Grade Points.',
-    '50-59:3 Grade Points.',
-    '45-49:2 Grade Points.',
-    '40-44:1 Grade Point.',
-    '0-39:0 Grade Points.',
-  ];
-  let cursorX = x;
-  values.forEach((value, i) => {
-    drawWordCell(page, { x: cursorX, top, width: widths[i], height, value, fill: colors.white, border: colors.grid, font: i === 0 ? fonts.bold : fonts.regular, size: i === 0 ? 6.2 : 6.8, color: colors.black, align: 'center', pad: 3 });
-    cursorX += widths[i];
-  });
-}
-
-async function drawWordComments(page, pdfDoc, formTeacher, fonts, colors, teacherComment, headComment) {
-  const x = 36;
-  const width = 540;
-  const leftW = 324;
-  const rightW = 216;
-  const rowH = 24;
-  const headName = valueFromMeta('head_of_school_name', 'James Idoko Ajah');
-
-  const teacherTop = 326;
-  drawWordCell(page, { x, top: teacherTop, width, height: rowH, value: `Form Teacher's Comment :  ${teacherComment}`, fill: colors.white, border: colors.grid, font: fonts.regular, size: 8, color: colors.black, pad: 5 });
-  drawWordCell(page, { x, top: teacherTop - rowH, width: leftW, height: rowH, value: `Form Teacher :${formTeacher.teacherName || ''}`, fill: colors.white, border: colors.grid, font: fonts.regular, size: 8, color: colors.black, pad: 5 });
-  drawWordCell(page, { x: x + leftW, top: teacherTop - rowH, width: rightW, height: rowH, value: "Form Teacher's Signature:", fill: colors.white, border: colors.grid, font: fonts.regular, size: 8, color: colors.black, align: 'center' });
-
-  const teacherSigPath = formTeacher.teacherSignaturePath || '';
-  const teacherSig = await embedImageIfPresent(pdfDoc, teacherSigPath);
-  if (teacherSig) page.drawImage(teacherSig, { x: x + leftW + 70, y: teacherTop - (rowH * 2) + 4, width: 70, height: 18 });
-
-  const headTop = 254;
-  drawWordCell(page, { x, top: headTop, width, height: rowH, value: `Head of School Comment:  ${headComment}`, fill: colors.white, border: colors.grid, font: fonts.regular, size: 8, color: colors.black, pad: 5 });
-  drawWordCell(page, { x, top: headTop - rowH, width: leftW, height: rowH, value: `Head of School: ${headName}`, fill: colors.white, border: colors.grid, font: fonts.regular, size: 8, color: colors.black, pad: 5 });
-  drawWordCell(page, { x: x + leftW, top: headTop - rowH, width: rightW, height: rowH, value: "Head of School's Signature :", fill: colors.white, border: colors.grid, font: fonts.regular, size: 8, color: colors.black, align: 'center' });
-  const headSig = await embedImageIfPresent(pdfDoc, valueFromMeta('head_signature_path', ''));
-  if (headSig) page.drawImage(headSig, { x: x + leftW + 70, y: headTop - (rowH * 2) + 4, width: 70, height: 18 });
-}
-
-function drawWordScoreChart(page, rows, fonts, colors, degrees) {
-  const x = 36;
-  const top = 676;
-  const width = 540;
-  const height = 300;
-  drawCell(page, { x, top, width, height, fill: colors.white, border: colors.grid, borderWidth: 0.35 });
-  drawCenteredText(page, 'Chart Title', x + (width / 2), top - 24, 14, fonts.regular, colors.chartText);
-
-  const plotX = x + 52;
-  const plotY = top - height + 82;
-  const plotW = width - 72;
-  const plotH = height - 130;
-  [0, 20, 40, 60, 80, 100, 120].forEach(mark => {
-    const y = plotY + (plotH * mark / 120);
-    line(page, plotX, y, plotX + plotW, y, colors.chartGrid, 0.35);
-    drawFittedText(page, String(mark), x + 18, y - 3, 22, 7, fonts.regular, colors.chartText, { align: 'right' });
-  });
-
-  const chartRows = rows.slice(0, 18);
-  const colorsList = colors.chartBars || [colors.blue];
-  const slot = plotW / Math.max(chartRows.length, 1);
-  chartRows.forEach((row, i) => {
-    const barW = Math.min(12, slot * 0.32);
-    const score = Math.max(0, Math.min(120, Number(row.total || 0)));
-    const barH = plotH * score / 120;
-    const bx = plotX + (slot * i) + ((slot - barW) / 2);
-    page.drawRectangle({ x: bx, y: plotY, width: barW, height: barH, color: colorsList[i % colorsList.length] });
-    const label = trimToFit(fonts.regular, row.subjectName || '', 6.8, 82);
-    page.drawText(label, {
-      x: bx - 4,
-      y: plotY - 14,
-      size: 6.8,
-      font: fonts.regular,
-      color: colors.chartText,
-      rotate: degrees(48),
-    });
-  });
-}
-
-async function generateReportPdf({ studentId, classCode, examType }) {
-  const { PDFDocument, StandardFonts, rgb, degrees } = loadPdfLib();
+// Everything a report sheet shows, gathered once. `allowEmpty` lets the
+// on-screen bulk viewer show a pupil who has no scores yet (the PDF refuses).
+function reportContext({ studentId, classCode, examType, allowEmpty = false }) {
   const academic = activeAcademic();
   const student = one(
     `SELECT s.*, c.label AS classLabel, u.grade
@@ -2846,7 +3578,7 @@ async function generateReportPdf({ studentId, classCode, examType }) {
   if (!student) throw new Error('Student not found for selected class');
 
   const rows = classReportRows(classCode, examType, studentId);
-  if (!rows.length) throw new Error(`No ${examType} results found for ${student.name}`);
+  if (!rows.length && !allowEmpty) throw new Error(`No ${examType} results found for ${student.name}`);
   const skillRating = skillRatingForReport(student.id, classCode, examType);
 
   const countedRows = rows.filter(row => !row.isAbsent);
@@ -2854,64 +3586,416 @@ async function generateReportPdf({ studentId, classCode, examType }) {
   const totalScore = rowTotals.reduce((sum, value) => sum + value, 0);
   const subjectMax = maxScoreForExamType(examType);
   const average = countedRows.length ? Math.round((totalScore / (countedRows.length * subjectMax)) * 100) : 0;
-  const schoolDays = Number(valueFromMeta('school_days', 102));
-  const present = Math.round((Number(student.att || 0) / 100) * schoolDays);
+
+  // the class teacher's attendance for this term and exam when they've saved it;
+  // otherwise the figures the report has always used
+  const savedAttendance = one(
+    'SELECT school_days AS schoolDays, days_absent AS daysAbsent FROM attendance_summaries WHERE academic_id = ? AND student_id = ? AND exam_type = ?',
+    academic.id, student.id, examType
+  );
+  const computedSchoolDays = computeSchoolDays(academic.id);
+  const schoolDays = savedAttendance ? savedAttendance.schoolDays
+    : computedSchoolDays != null ? computedSchoolDays : Number(valueFromMeta('school_days', 102));
+  const present = savedAttendance ? Math.max(0, schoolDays - savedAttendance.daysAbsent)
+    : Math.round((Number(student.att || 0) / 100) * schoolDays);
   const absent = Math.max(0, schoolDays - present);
-  const formTeacher = rows.find(row => row.teacherSignaturePath) || rows[0] || {};
-
-  const pdfDoc = await PDFDocument.create();
-  const fonts = {
-    regular: await pdfDoc.embedFont(StandardFonts.Helvetica),
-    bold: await pdfDoc.embedFont(StandardFonts.HelveticaBold),
-    italic: await pdfDoc.embedFont(StandardFonts.HelveticaOblique),
-  };
-  const colors = {
-    black: rgb(0.04, 0.04, 0.04),
-    blue: rgb(0.18, 0.47, 0.70),
-    green: rgb(0.0, 0.42, 0.18),
-    white: rgb(1, 1, 1),
-    grid: rgb(0.65, 0.65, 0.65),
-    headerGrey: rgb(0.85, 0.85, 0.85),
-    sectionGrey: rgb(0.94, 0.94, 0.94),
-    chartGrid: rgb(0.80, 0.80, 0.80),
-    chartText: rgb(0.32, 0.32, 0.32),
-    chartBars: [
-      rgb(0.29, 0.46, 0.75), rgb(0.93, 0.45, 0.16), rgb(0.60, 0.60, 0.60),
-      rgb(1, 0.75, 0.14), rgb(0.36, 0.62, 0.82), rgb(0.43, 0.68, 0.29),
-      rgb(0.16, 0.27, 0.50), rgb(0.62, 0.25, 0.07), rgb(0.38, 0.38, 0.38),
-      rgb(0.63, 0.48, 0.00), rgb(0.17, 0.37, 0.56), rgb(0.29, 0.46, 0.21),
-    ],
-    infoLabel: rgb(0.86, 0.93, 0.98),
-    infoValue: rgb(0.96, 0.96, 0.96),
-    academicStripe: rgb(0.92, 0.96, 1),
-    skillStripe: rgb(0.93, 0.97, 1),
-    attendanceStripe: rgb(0.96, 0.96, 0.96),
-    gradeFill: rgb(0.90, 0.95, 0.90),
-    commentCream: rgb(1, 0.97, 0.90),
-    commentGreen: rgb(0.90, 0.96, 0.90),
-  };
-
-  const page1 = pdfDoc.addPage([612, 792]);
-  await drawWordHeader(page1, pdfDoc, fonts, colors);
-  drawCenteredText(page1, reportHeading(academic, examType), 306, 674, 10, fonts.bold, colors.black);
-  await drawWordStudentInfo(page1, pdfDoc, student, rows, totalScore, average, subjectMax, fonts, colors);
-  drawWordMainTable(page1, rows, examType, skillRating, { schoolDays, present, absent, percent: student.att || 0 }, fonts, colors);
-  drawWordGradeKey(page1, fonts, colors);
-
+  // Form Teacher = the form teacher of the pupil's arm, else the class's class
+  // teacher (one who has signed first); otherwise a subject teacher (never the
+  // admin, who may have entered some scores).
+  const formTeacher = one(
+    `SELECT u.name AS teacherName, u.signature_path AS teacherSignaturePath
+     FROM class_arms ca JOIN users u ON u.id = ca.form_teacher_id
+     WHERE ca.id = ? AND u.role = 'teacher'`,
+    student.class_arm_id || 0
+  ) || one(
+    `SELECT u.name AS teacherName, u.signature_path AS teacherSignaturePath
+     FROM teacher_assignments ta JOIN users u ON u.id = ta.teacher_id
+     WHERE ta.class_code = ? AND ta.teacher_type = 'class_teacher' AND u.role = 'teacher'
+     ORDER BY (COALESCE(u.signature_path, '') = ''), ta.id LIMIT 1`,
+    classCode
+  ) || rows.find(row => row.teacherSignaturePath && row.teacherRole === 'teacher')
+    || rows.find(row => row.teacherRole === 'teacher') || {};
   const { teacherComment, headComment } = resolveReportComments({
     academicId: academic.id, studentId: student.id, examType, average,
   });
+  return {
+    academic, student, rows, skillRating, totalScore, subjectMax, average,
+    schoolDays, present, absent, formTeacher,
+    teacherComment, headComment,
+  };
+}
 
-  const page2 = pdfDoc.addPage([612, 792]);
-  await drawWordHeader(page2, pdfDoc, fonts, colors);
-  drawWordScoreChart(page2, rows, fonts, colors, degrees);
-  await drawWordComments(page2, pdfDoc, formTeacher, fonts, colors, teacherComment, headComment);
-  text(page2, `NEXT TERM BEGINS: ${String(valueFromMeta('next_term_begins', 'MONDAY 27TH APRIL, 2026')).toUpperCase()}`, 36, 174, 9.5, fonts.bold, { color: colors.black });
+// Once a class's result for an exam is published, teachers can't change
+// anything that appears on it until the admin unpublishes.
+const RESULT_LOCKED_MESSAGE = 'This result has been published, so it can no longer be changed. Ask the admin to unpublish it first.';
 
+function resultIsPublished(classCode, examType) {
+  const academic = activeAcademic();
+  return !!(academic && one(
+    'SELECT id FROM report_publications WHERE academic_id = ? AND class_code = ? AND exam_type = ? LIMIT 1',
+    academic.id, classCode, examType
+  ));
+}
+
+// Everything the Review Results broadsheet shows for one class + exam.
+// Shared by the admin page and the class teacher's copy of it.
+function broadsheetPayload(classCode, examType, classArmId = null) {
+  const academic = activeAcademic();
+  const students = classArmId
+    ? all(
+        `SELECT id, name, initials, gender, att, photo_path AS photoPath, parent_email AS parentEmail FROM students WHERE class_code = ? AND class_arm_id = ? ORDER BY name`,
+        classCode, classArmId
+      )
+    : all(
+        `SELECT id, name, initials, gender, att, photo_path AS photoPath, parent_email AS parentEmail FROM students WHERE class_code = ? ORDER BY name`,
+        classCode
+      );
+  const batches = all(
+    `SELECT rb.id, rb.subject_id AS subjectId,
+            s.name AS subjectName, s.code AS subjectCode,
+            u.name AS teacherName
+     FROM result_batches rb
+     JOIN subjects s ON s.id = rb.subject_id
+     JOIN users u ON u.id = rb.teacher_id
+     WHERE rb.class_code = ? AND rb.exam_type = ? AND rb.academic_id = ?`,
+    classCode, examType, academic.id
+  );
+  const seen = new Set();
+  const subjects = [];
+  for (const b of batches) {
+    if (!seen.has(b.subjectId)) { seen.add(b.subjectId); subjects.push({ id: b.subjectId, name: b.subjectName, code: b.subjectCode, teacherName: b.teacherName, batchId: b.id }); }
+  }
+  const scoreMatrix = {};
+  for (const sub of subjects) {
+    const entries = all(
+      `SELECT student_id AS sid, ca_score AS ca, exam_score AS ex, total_score AS tot, is_absent AS isAbsent
+       FROM result_entries WHERE batch_id = ? AND is_excluded = 0`,
+      sub.batchId
+    );
+    for (const e of entries) {
+      if (!scoreMatrix[e.sid]) scoreMatrix[e.sid] = {};
+      // Absent entries are kept out of the matrix entirely so every average/
+      // ranking calculation below (which only ever reads existing matrix
+      // entries) naturally treats them the same as "no score yet" — never
+      // counted, never dragging an average down.
+      if (!e.isAbsent) scoreMatrix[e.sid][sub.id] = { ca: e.ca, ex: e.ex, tot: e.tot };
+    }
+  }
+  const subjMax = maxScoreForExamType(examType);
+  const studentData = students.map(st => {
+    let grand = 0; let counted = 0;
+    for (const sub of subjects) { const s = scoreMatrix[st.id]?.[sub.id]; if (s) { grand += s.tot; counted++; } }
+    const maxPoss = counted * subjMax;
+    return { ...st, grandTotal: grand, maxPossible: maxPoss, avgPct: maxPoss > 0 ? +(grand / maxPoss * 100).toFixed(2) : 0 };
+  });
+  const sorted = [...studentData].sort((a, b) => b.grandTotal - a.grandTotal);
+  const posMap = {};
+  sorted.forEach((s, i) => { posMap[s.id] = i + 1; });
+  const rankedStudents = studentData.map(s => {
+    const { teacherComment, headComment } = resolveReportComments({
+      academicId: academic.id, studentId: s.id, examType, average: s.avgPct,
+    });
+    const saved = one(
+      'SELECT teacher_comment AS teacherComment, head_comment AS headComment FROM report_comments WHERE academic_id = ? AND student_id = ? AND exam_type = ?',
+      academic.id, s.id, examType
+    ) || {};
+    const suggestedComment = commentBankMatch(s.avgPct)
+      || valueFromMeta('head_comment_default', 'Great work! Your diligence in your academics is impressive.');
+    const dailyAttendance = attendanceCounts(s.id, 'daily');
+    const lessonAttendance = attendanceCounts(s.id, 'lesson');
+    return {
+      ...s, position: posMap[s.id] || '—', teacherComment, headComment, suggestedComment, dailyAttendance, lessonAttendance,
+      savedTeacherComment: saved.teacherComment || '', savedHeadComment: saved.headComment || '',
+      // Class teacher's "Auto": same bank match, but the teacher's default wording.
+      suggestedTeacherComment: commentBankMatch(s.avgPct)
+        || valueFromMeta('teacher_comment_default', 'Well done! Your result is remarkable. Do not relent in your efforts.'),
+    };
+  });
+
+  // Per-subject rank: where a student placed among classmates in just that
+  // one subject, shown as a small badge under each subject's Total Score.
+  const subjectRanks = {};
+  for (const sub of subjects) {
+    const withScores = students
+      .map(st => ({ id: st.id, tot: scoreMatrix[st.id]?.[sub.id]?.tot }))
+      .filter(s => s.tot != null)
+      .sort((a, b) => b.tot - a.tot);
+    const ranks = {};
+    withScores.forEach((s, i) => { ranks[s.id] = i + 1; });
+    subjectRanks[sub.id] = ranks;
+  }
+  const subjectStats = subjects.map(sub => {
+    const scores = students.map(st => scoreMatrix[st.id]?.[sub.id]?.tot).filter(v => v != null);
+    const total = scores.reduce((a, b) => a + b, 0);
+    const avg = scores.length ? +(total / scores.length).toFixed(2) : 0;
+    const max = scores.length ? Math.max(...scores) : 0;
+    const uniqueSorted = [...new Set(scores)].sort((a, b) => b - a);
+    const second = uniqueSorted[1] ?? null;
+    return {
+      ...sub,
+      totalScore: total,
+      studentCount: scores.length,
+      average: avg,
+      topStudents: students.filter(st => scoreMatrix[st.id]?.[sub.id]?.tot === max && max > 0).map(st => `${st.name} (${max})`),
+      secondStudents: second != null ? students.filter(st => scoreMatrix[st.id]?.[sub.id]?.tot === second).map(st => `${st.name} (${second})`) : [],
+    };
+  });
+  const grandTotalAvgs = +subjectStats.reduce((a, b) => a + b.average, 0).toFixed(2);
+  const classScoreAvg  = subjects.length ? +(grandTotalAvgs / subjects.length).toFixed(2) : 0;
+  const best = sorted[0] || null;
+  return {
+    academic, examType, subjMax, subjects, students: rankedStudents, scoreMatrix, subjectStats, subjectRanks,
+    published: resultIsPublished(classCode, examType),
+    schoolInfo: schoolInfoFromMeta(),
+    stats: {
+      activeStudents: students.length,
+      grandTotalSubjectScoreAverages: grandTotalAvgs,
+      classScoreAverage: classScoreAvg,
+      bestStudent: best ? { name: best.name, grandTotal: `${best.grandTotal} / ${best.maxPossible}`, average: best.avgPct } : null,
+    },
+  };
+}
+
+function isClassTeacherOf(teacherId, classCode) {
+  return !!one(
+    `SELECT id FROM teacher_assignments WHERE teacher_id = ? AND class_code = ? AND teacher_type = 'class_teacher' LIMIT 1`,
+    teacherId, classCode
+  );
+}
+
+function schoolInfoFromMeta() {
+  return {
+    name: valueFromMeta('school_name', 'UNIQUE CHILDREN SCHOOL'),
+    address: valueFromMeta('school_address', 'Block 12, Plot 350 Norus Close, Omole Estate Phase 1'),
+    phone: valueFromMeta('school_phone', '08034106866'),
+    email: valueFromMeta('school_email', 'info@uniquegroupofschools.com'),
+    website: valueFromMeta('school_website', 'uniquegroupofschools.com'),
+  };
+}
+
+function classSheets(classCode, examType, classArmId = null) {
+  const students = classArmId
+    ? all('SELECT id FROM students WHERE class_code = ? AND class_arm_id = ? ORDER BY name', classCode, classArmId)
+    : all('SELECT id FROM students WHERE class_code = ? ORDER BY name', classCode);
+  return students.map(st => reportSheetData(
+    reportContext({ studentId: st.id, classCode, examType, allowEmpty: true }), examType
+  ));
+}
+
+// Every pupil with results for this class + exam, merged into one PDF (null if none).
+async function classResultsPdf(classCode, examType, classArmId = null) {
+  const students = classArmId
+    ? all('SELECT id FROM students WHERE class_code = ? AND class_arm_id = ? ORDER BY name', classCode, classArmId)
+    : all('SELECT id FROM students WHERE class_code = ? ORDER BY name', classCode);
+  const { PDFDocument } = loadPdfLib();
+  const merged = await PDFDocument.create();
+  for (const st of students) {
+    if (!classReportRows(classCode, examType, st.id).length) continue;
+    try {
+      const doc = await PDFDocument.load(await generateReportPdf({ studentId: st.id, classCode, examType }));
+      const pages = await merged.copyPages(doc, doc.getPageIndices());
+      pages.forEach(p => merged.addPage(p));
+    } catch (err) {
+      console.error(`class-pdf: skipped ${st.id}: ${err.message}`);
+    }
+  }
+  return merged.getPageCount() ? Buffer.from(await merged.save()) : null;
+}
+
+function reportHeadName() {
+  return valueFromMeta('head_of_school_name', 'James Idoko Ajah');
+}
+
+// The report sheet's contents (names, scores, grades, comments…) for one
+// pupil, in the shape report-sheet.js lays out. The PDF and the on-screen
+// sheet are both drawn from that one layout.
+function sheetDate(raw) {
+  const s = String(raw || '').trim();
+  let m = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (m) return { y: +m[1], m: +m[2], d: +m[3] };
+  m = s.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{4})$/);
+  if (m) return { y: +m[3], m: +m[2], d: +m[1] };
+  return null;
+}
+
+function lagosNow() {
+  const parts = Object.fromEntries(new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Africa/Lagos', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: true,
+  }).formatToParts(new Date()).map(p => [p.type, p.value]));
+  return parts;
+}
+
+function reportNextTerm(academic) {
+  const termNo = Number(String(academic.termLabel || '').match(/[123]/)?.[0] || 0);
+  const names = { 1: 'FIRST TERM', 2: 'SECOND TERM', 3: 'THIRD TERM' };
+  let session = sessionHeadingLabel(academic.sessionLabel);
+  let next = termNo + 1;
+  if (termNo === 3) {
+    next = 1;
+    const years = session.match(/^(\d{4})-(\d{4})$/);
+    if (years) session = `${+years[1] + 1}-${+years[2] + 1}`;
+  }
+  // "Monday 14th of September 2026", from the next term's start date in Academics
+  const nextTerm = one(
+    `SELECT start_date AS startDate FROM academic_terms
+     WHERE REPLACE(session_label, '/', '-') = ? AND term_label = ?`,
+    session, `Term ${next}`
+  );
+  const start = sheetDate(nextTerm?.startDate);
+  let begins = String(valueFromMeta('next_term_begins', '')).trim();
+  if (start) {
+    const date = new Date(Date.UTC(start.y, start.m - 1, start.d));
+    const weekday = date.toLocaleDateString('en-GB', { weekday: 'long', timeZone: 'UTC' });
+    const month = date.toLocaleDateString('en-GB', { month: 'long', timeZone: 'UTC' });
+    const suffix = (start.d % 100 >= 11 && start.d % 100 <= 13) ? 'th' : ({ 1: 'st', 2: 'nd', 3: 'rd' }[start.d % 10] || 'th');
+    begins = `${weekday} ${start.d}${suffix} of ${month} ${start.y}`;
+  }
+  return {
+    term: names[next] ? `${names[next]} of ${session} Academic Session.` : '',
+    begins: begins ? (/[.!]$/.test(begins) ? begins : `${begins}.`) : '',
+  };
+}
+
+// Result sheet watermark (Result Sheet Preferences): the school logo unless
+// the admin uploads another picture or turns it off.
+const DEFAULT_WATERMARK = 'report_assets/school-logo.png';
+function reportWatermark() {
+  const stored = valueFromMeta('report_watermark_path', '');
+  if (stored === 'none') return { path: '', mode: 'none' };
+  if (stored && absoluteAssetPath(stored)) return { path: stored, mode: 'custom' };
+  return { path: DEFAULT_WATERMARK, mode: 'default' };
+}
+
+function reportSkillRows(skillRating) {
+  return {
+    affective: AFFECTIVE_SKILLS.map(([key, , label]) => ({ key, label, rating: skillRating?.affective?.[key] ?? '-' })),
+    psychomotor: PSYCHOMOTOR_SKILLS.map(([key, , label]) => ({ key, label, rating: skillRating?.psychomotor?.[key] ?? '-' })),
+  };
+}
+
+function reportSheetFields(ctx, examType) {
+  const {
+    academic, student, rows, skillRating, totalScore, subjectMax, schoolDays, present, absent, formTeacher,
+    teacherComment, headComment,
+  } = ctx;
+  const isFinal = examType === 'Final Exam';
+  const counted = rows.filter(row => !row.isAbsent);
+  const maxScore = counted.length * subjectMax;
+  const averageExact = maxScore ? (totalScore / maxScore) * 100 : 0;
+  const overall = gradeForPct(averageExact);
+  const school = schoolInfoFromMeta();
+  const account = one('SELECT email, dob FROM users WHERE id = ?', student.id) || {};
+  const dob = sheetDate(account.dob) || sheetDate(valueFromMeta(`student_dob_${student.id}`, ''));
+  const now = lagosNow();
+  let age = '';
+  if (dob) {
+    age = Number(now.year) - dob.y;
+    if (Number(now.month) < dob.m || (Number(now.month) === dob.m && Number(now.day) < dob.d)) age -= 1;
+  }
+  const arm = student.class_arm_id ? one('SELECT name FROM class_arms WHERE id = ?', student.class_arm_id) : null;
+  const classSize = arm
+    ? one('SELECT COUNT(*) AS count FROM students WHERE class_code = ? AND class_arm_id = ?', student.class_code, student.class_arm_id).count
+    : one('SELECT COUNT(*) AS count FROM students WHERE class_code = ?', student.class_code).count;
+  const pad = v => String(v).padStart(2, '0');
+  const assetOrEmpty = p => (p && absoluteAssetPath(p) ? p : '');
+  const gender = String(student.gender || '').trim().toUpperCase();
+
+  const columns = isFinal
+    ? [{ label: 'Mid Term Test', max: '(30)' }, { label: 'Examination', max: '(70)' }, { label: 'Total Score', max: '(100)', bold: true }]
+    : [{ label: 'Mid Term Test', max: `(${subjectMax})`, bold: true }];
+  const shown = v => (v == null || v === '' ? '-' : v);
+  const subjects = rows.map(row => {
+    if (row.isAbsent) {
+      return { subject: row.subjectName, cells: columns.map(() => 'ABS'), grade: '-', remark: 'Absent' };
+    }
+    const pct = row.total != null && subjectMax ? (Number(row.total) / subjectMax) * 100 : null;
+    const band = pct == null ? null : gradeForPct(pct);
+    return {
+      subject: row.subjectName,
+      cells: isFinal ? [shown(row.ca), shown(row.exam), shown(row.total)] : [shown(row.total)],
+      grade: band ? band.grade : '-',
+      remark: band ? band.remark : '-',
+    };
+  });
+
+  return {
+    school: { ...school, motto: valueFromMeta('school_motto', '-') },
+    heading: `${termHeadingLabel(academic.termLabel)}, ${sessionHeadingLabel(academic.sessionLabel)} (${isFinal ? 'END OF TERM REPORT' : 'MID TERM REPORT'})`,
+    info: {
+      left: [
+        ['Name:', String(student.name || '').toUpperCase()],
+        ['Reg. No.:', student.reg_no || student.id],
+        ['Gender:', gender === 'MALE' ? 'M' : gender === 'FEMALE' ? 'F' : gender],
+        ['Age:', age === '' ? '' : String(age)],
+        ['DOB:', dob ? `${pad(dob.d)}-${pad(dob.m)}-${dob.y}` : ''],
+        ['Class:', `${student.classLabel}${arm ? ` - ${arm.name}` : ''}`.toUpperCase()],
+        ['Email:', account.email || student.parent_email || ''],
+      ],
+      right: [
+        ['Performance Grade:', counted.length ? `${overall.grade} (${overall.remark})` : '-'],
+        ['Class Size:', String(classSize)],
+        ['No. of Subjects:', String(rows.length)],
+        ['Student Total Score:', `${totalScore} / ${maxScore}`],
+        ['Student Average (%):', `${averageExact.toFixed(2)}%`],
+        ['Result Summary:', counted.length ? overall.remark : '-', true],
+      ],
+    },
+    photoPath: assetOrEmpty(student.photo_path) || 'report_assets/student-placeholder.png',
+    watermarkPath: reportWatermark().path,
+    columns,
+    subjects,
+    ...reportSkillRows(skillRating),
+    attendance: [
+      ['No. of School Days :', String(schoolDays)],
+      ['No. of Days Present :', String(present)],
+      ['No. of Days Absent :', String(absent)],
+      ['% Attendance :', `${(schoolDays ? (present / schoolDays) * 100 : 0).toFixed(2)}%`],
+    ],
+    gradeKey: [...gradeScale].sort((a, b) => Number(b.min) - Number(a.min))
+      .map(g => ({ range: `${g.min}-${g.max}:`, grade: g.grade, remark: g.remark })),
+    chart: rows.map(row => {
+      const pct = !row.isAbsent && row.total != null && subjectMax ? (Number(row.total) / subjectMax) * 100 : 0;
+      return { subject: row.subjectName || '', value: pct, label: row.isAbsent || row.total == null ? '' : String(Math.round(pct)) };
+    }),
+    comments: {
+      teacherComment,
+      formTeacherName: String(formTeacher.teacherName || '').toUpperCase(),
+      teacherSignaturePath: assetOrEmpty(formTeacher.teacherSignaturePath),
+      headComment,
+      headName: String(reportHeadName()).toUpperCase(),
+      headSignaturePath: assetOrEmpty(valueFromMeta('head_signature_path', '')),
+    },
+    nextTerm: reportNextTerm(academic),
+    printedAt: `${now.day}-${now.month}-${now.year} ${now.hour}:${now.minute} ${String(now.dayPeriod || '').toLowerCase()}`,
+  };
+}
+
+// What the on-screen bulk viewer needs per pupil: who it is plus the drawn layout.
+function reportSheetData(ctx, examType) {
+  return {
+    studentId: ctx.student.id,
+    name: ctx.student.name,
+    parentEmail: ctx.student.parent_email || '',
+    hasResults: ctx.rows.length > 0,
+    layout: layoutReportSheet(reportSheetFields(ctx, examType)),
+  };
+}
+
+async function generateReportPdf({ studentId, classCode, examType }) {
+  const { PDFDocument } = loadPdfLib();
+  const layout = layoutReportSheet(reportSheetFields(reportContext({ studentId, classCode, examType }), examType));
+  const pdfDoc = await PDFDocument.create();
+  await drawLayoutPdf(pdfDoc, layout, async src => {
+    try {
+      return await embedImageIfPresent(pdfDoc, src);
+    } catch {
+      return null; // an unreadable photo or signature just leaves its box empty
+    }
+  });
   return Buffer.from(await pdfDoc.save());
 }
 
-async function sendParentEmail({ to, studentName, pdfPath }) {
+async function sendParentEmail({ to, studentName, pdfPath, pdfBytes }) {
   const config = smtpConfigStatus();
   const host = process.env.SMTP_HOST;
   if (!config.configured) return { status: 'email_not_configured', error: `Email setup missing: ${config.missing.join(', ')}` };
@@ -2922,7 +4006,7 @@ async function sendParentEmail({ to, studentName, pdfPath }) {
   if (!to || !from) return { status: 'missing_email_address', error: 'Parent or sender email is missing' };
 
   const boundary = `----ls-${crypto.randomBytes(8).toString('hex')}`;
-  const pdf = fs.readFileSync(pdfPath).toString('base64').replace(/(.{76})/g, '$1\r\n');
+  const pdf = (pdfBytes || fs.readFileSync(pdfPath)).toString('base64').replace(/(.{76})/g, '$1\r\n');
   const message = [
     `From: ${from}`,
     `To: ${to}`,
@@ -2933,7 +4017,7 @@ async function sendParentEmail({ to, studentName, pdfPath }) {
     `--${boundary}`,
     'Content-Type: text/plain; charset=utf-8',
     '',
-    `Dear Parent,\r\n\r\nPlease find attached the published result report for ${studentName}.\r\n\r\nRegards,\r\nUnique Children School`,
+    `Dear Parent,\r\n\r\nPlease find attached the result report for ${studentName}.\r\n\r\nRegards,\r\nUnique Children School`,
     `--${boundary}`,
     'Content-Type: application/pdf',
     'Content-Transfer-Encoding: base64',
@@ -3015,6 +4099,113 @@ function smtpSend({ host, port, user, pass, from, to, message }) {
   });
 }
 
+// Pupils' answers are written to disk together. Each save to disk costs several ms
+// however little it holds, and the server can't answer anyone else meanwhile, so
+// with a full hall answering one save each queued everyone up. Answers arriving
+// within a few ms of each other now share one save; each pupil is told "saved"
+// only once theirs is on disk.
+const answerQueue = [];
+let answerFlushTimer = null;
+function saveAnswer(attemptId, questionId, selectedOption) {
+  return new Promise((resolve, reject) => {
+    answerQueue.push({ attemptId, questionId, selectedOption, resolve, reject });
+    answerFlushTimer ||= setTimeout(flushAnswers, 10);
+  });
+}
+function flushAnswers() {
+  answerFlushTimer = null;
+  // another change is part-way through its own transaction: come back in a moment
+  if (db.isTransaction) { answerFlushTimer = setTimeout(flushAnswers, 10); return; }
+  const batch = answerQueue.splice(0);
+  const done = [];
+  try {
+    db.exec('BEGIN');
+    const submitted = db.prepare('SELECT submitted_at AS submittedAt FROM cbt_attempts WHERE id = ?');
+    const upsert = db.prepare(
+      `INSERT INTO cbt_attempt_answers (attempt_id, question_id, selected_option) VALUES (?, ?, ?)
+       ON CONFLICT(attempt_id, question_id) DO UPDATE SET selected_option = excluded.selected_option`
+    );
+    for (const a of batch) {
+      try {
+        // handed in (e.g. the paper was closed) since this answer arrived
+        if (submitted.get(a.attemptId)?.submittedAt) { a.reject(Object.assign(new Error('Already submitted'), { submitted: true })); continue; }
+        upsert.run(a.attemptId, a.questionId, a.selectedOption);
+        done.push(a);
+      } catch (err) {
+        a.reject(err);
+      }
+    }
+    db.exec('COMMIT');
+    done.forEach(a => a.resolve());
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch { /* nothing to undo */ }
+    batch.forEach(a => a.reject(err)); // (no effect on ones already turned away above)
+  }
+}
+
+// Marks a CBT attempt against the paper's current questions, stamps it
+// submitted and records the score. Shared by the student Submit button, the
+// exam computer closing a paper, and uploading offline (LAN) results.
+function markCbtAttempt(scheduleSubjectId, studentId, attemptId, recordedBy, submittedAt = new Date().toISOString()) {
+  const questions = paperQuestionRows(scheduleSubjectId, 'q.id, q.marks, q.options');
+  const answered = new Map(
+    all('SELECT question_id AS questionId, selected_option AS selectedOption FROM cbt_attempt_answers WHERE attempt_id = ?', attemptId)
+      .map(a => [a.questionId, a.selectedOption])
+  );
+  let score = 0;
+  let totalMarks = 0;
+  let questionsAttempted = 0;
+  questions.forEach(q => {
+    totalMarks += Number(q.marks) || 0;
+    const selected = answered.get(q.id);
+    if (selected === undefined || selected === null) return;
+    questionsAttempted += 1;
+    let options = [];
+    try { options = q.options ? JSON.parse(q.options) : []; } catch { options = []; }
+    if (options[selected]?.correct) score += Number(q.marks) || 0;
+  });
+  const ownTransaction = !db.isTransaction;
+  if (ownTransaction) db.exec('BEGIN');
+  try {
+    run('UPDATE cbt_attempts SET submitted_at = ? WHERE id = ?', submittedAt, attemptId);
+    run(
+      `INSERT INTO cbt_scores (schedule_subject_id, student_id, score, total_marks, questions_presented, questions_attempted, recorded_by, recorded_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(schedule_subject_id, student_id) DO UPDATE SET
+         score = excluded.score, total_marks = excluded.total_marks,
+         questions_presented = excluded.questions_presented, questions_attempted = excluded.questions_attempted,
+         recorded_by = excluded.recorded_by, recorded_at = excluded.recorded_at`,
+      scheduleSubjectId, studentId, score, totalMarks, questions.length, questionsAttempted, recordedBy, new Date().toISOString()
+    );
+    if (ownTransaction) db.exec('COMMIT');
+  } catch (err) {
+    if (ownTransaction) db.exec('ROLLBACK');
+    throw err;
+  }
+  return { score, totalMarks, questionsPresented: questions.length, questionsAttempted };
+}
+
+// Accounts a sign-in name can mean: the account ID, a pupil's Reg. No., or an
+// email address (the account's email, or a pupil's own student email).
+// Only an email can match more than one account.
+function findSignInAccounts(rawName) {
+  const name = String(rawName || '').trim();
+  if (!name) return [];
+  const byId = one('SELECT * FROM users WHERE id = ?', name.toUpperCase());
+  if (byId) return [byId];
+  const byUsername = one('SELECT * FROM users WHERE LOWER(username) = ?', name.toLowerCase());
+  if (byUsername) return [byUsername];
+  const byRegNo = one('SELECT id FROM students WHERE reg_no = ?', name);
+  if (byRegNo) return [one('SELECT * FROM users WHERE id = ?', byRegNo.id)].filter(Boolean);
+  if (!name.includes('@')) return [];
+  const email = name.toLowerCase();
+  const ids = new Set([
+    ...all('SELECT id FROM users WHERE LOWER(TRIM(email)) = ?', email).map(r => r.id),
+    ...all('SELECT id FROM students WHERE LOWER(TRIM(student_email)) = ?', email).map(r => r.id),
+  ]);
+  return [...ids].map(id => one('SELECT * FROM users WHERE id = ?', id)).filter(Boolean);
+}
+
 // Simple in-memory brute-force protection for /api/login. Keyed by the
 // login identifier (not IP) so repeated attempts against one account are
 // throttled regardless of source. No external store needed at this scale.
@@ -3055,107 +4246,74 @@ function resetLoginAttempts(identifier) {
   loginAttempts.delete(String(identifier || '').toUpperCase());
 }
 
-// ── FEES / BURSARY HELPERS (Finance MVP) ───────────────────────────────────
-// Self-contained helpers for the fee_invoices / fee_payments tables added in
-// createFeesSchema(). Kept separate from the result/academics helpers above
-// so this can be reviewed/lifted independently of the rest of server.js.
-const FEE_PAYMENT_STATUSES = ['successful', 'pending', 'failed'];
-
-function round2(n) {
-  return Math.round((Number(n) || 0) * 100) / 100;
-}
-
-function todayStr() {
-  return new Date().toISOString().slice(0, 10);
-}
-
-function invoicePaidAmount(invoiceId) {
-  return round2(one(
-    `SELECT COALESCE(SUM(amount), 0) AS paid FROM fee_payments WHERE invoice_id = ? AND status = 'successful'`,
-    invoiceId
-  ).paid);
-}
-
-// Attaches computed paid/balance/status/overdue fields to a raw invoice row
-// (a row already carrying `amount` and `dueDate` fields).
-function decorateInvoice(row) {
-  const paid = invoicePaidAmount(row.id);
-  const amount = round2(row.amount);
-  const balance = round2(amount - paid);
-  const overdue = balance > 0 && !!row.dueDate && row.dueDate < todayStr();
-  const status = balance <= 0 ? 'paid' : (paid > 0 ? 'partial' : 'unpaid');
-  return { ...row, amount, paid, balance, status, overdue };
-}
-
-function feeInvoiceById(id) {
-  const row = one(
-    `SELECT fi.id, fi.student_id AS studentId, st.name AS studentName, st.parent_email AS parentEmail,
-            fi.academic_id AS academicId, fi.class_code AS classCode, c.label AS classLabel,
-            fi.fee_type AS feeType, fi.description, fi.amount, fi.due_date AS dueDate,
-            fi.created_by AS createdBy, fi.created_at AS createdAt
-     FROM fee_invoices fi
-     JOIN students st ON st.id = fi.student_id
-     JOIN classes c ON c.code = fi.class_code
-     WHERE fi.id = ?`,
-    Number(id)
-  );
-  if (!row) return null;
-  const payments = all(
-    `SELECT id, amount, method, reference, status, note, recorded_by AS recordedBy, recorded_at AS recordedAt
-     FROM fee_payments WHERE invoice_id = ? ORDER BY recorded_at DESC`,
-    row.id
-  ).map(p => ({ ...p, amount: round2(p.amount) }));
-  return { ...decorateInvoice(row), payments };
-}
-
-function validateFeeAmount(value) {
-  const amount = Number(value);
-  if (!Number.isFinite(amount) || amount <= 0) throw new Error('Amount must be a positive number');
-  return round2(amount);
-}
-
 async function handleApi(req, res, url) {
+  if (financeAccess.refuseIfOutOfScope(sessionUser(req), req, res, url, sendJson)) return;
+  if (await enrolment.handle(req, res, url)) return;
+  if (await studentsMod.handle(req, res, url)) return;
+  if (await termSetup.handle(req, res, url)) return;
+  if (await finance.handle(req, res, url)) return;
+  if (await security.handleAdmin(req, res, url)) return;
+  if (await security.handleLoginSteps(req, res, url, publicUser)) return;
   if (req.method === 'POST' && url.pathname === '/api/login') {
     const body = await readJson(req);
     const id = String(body.id || '').trim().toUpperCase();
     const password = String(body.password || '');
 
+    if (security.ipBlocked(req)) {
+      return sendJson(res, 429, { error: 'Too many failed sign-in attempts from this network. Please try again in 30 minutes.' });
+    }
     const rateLimit = loginRateLimitStatus(id);
     if (!rateLimit.allowed) {
       return sendJson(res, 429, { error: rateLimit.message });
     }
 
-    const user = one('SELECT * FROM users WHERE id = ?', id);
-    if (!user || !verifyPassword(password, user.password)) {
+    // ID, pupil Reg. No. or email address; records-only staff (role 'staff') never sign in
+    // on the exam server only pupils and admins sign in
+    const candidates = findSignInAccounts(body.id).filter(u => u.role !== 'staff' && !(EXAM_MODE && u.role === 'teacher'));
+    const passwordOk = await Promise.all(candidates.map(u => verifyPasswordAsync(password, u.password)));
+    let matches = candidates.filter((u, i) => passwordOk[i]);
+    // The portal picked on the sign-in page must match the account, checked before
+    // anything else happens (e.g. a pupil's username and password typed into the
+    // Staff login must not go on to "choose a new password" for that pupil)
+    if (matches.length && ['admin', 'teacher', 'student'].includes(body.role)) {
+      // accountants / bursary officers are staff, not admins: Staff login only
+      const portalOf = u => (financeAccess.isFinanceUser(u) ? 'teacher' : u.role);
+      const forRole = matches.filter(u => portalOf(u) === body.role);
+      if (!forRole.length) {
+        recordFailedLogin(id);
+        security.audit(req, { id: matches[0].id, name: matches[0].name, role: matches[0].role }, `Sign-in refused (used the ${body.role} login)`, '', 'failed');
+        const portal = { admin: 'Admin', teacher: 'Staff', student: 'Pupil' };
+        const right = portal[portalOf(matches[0])];
+        return sendJson(res, 403, { error: `These are not ${portal[body.role]} sign-in details. If this is ${right ? (right === 'Admin' ? 'an ' : 'a ') + right : 'a different'} account, go back and choose ${right || 'the right portal'}.` });
+      }
+      matches = forRole;
+    }
+    if (matches.length > 1) {
+      return sendJson(res, 409, { error: 'This email address is used by more than one account. Please sign in with your ID instead.' });
+    }
+    const user = matches[0] || candidates[0];
+    if (!matches.length) {
       recordFailedLogin(id);
+      security.ipFailed(req);
+      security.audit(req, user ? { id: user.id, name: user.name, role: user.role } : { id, name: null, role: null },
+        'Wrong password at sign-in', user ? '' : 'Unknown ID', 'failed');
       return sendJson(res, 401, { error: 'Incorrect ID or password' });
     }
     if (!user.active) {
       recordFailedLogin(id);
+      security.audit(req, user, 'Sign-in refused (account switched off)', '', 'failed');
       return sendJson(res, 403, { error: 'This account has been deactivated. Contact the school administrator.' });
     }
     resetLoginAttempts(id);
-
-    const token = crypto.randomBytes(32).toString('hex');
-    const now = new Date();
-    const expires = new Date(now.getTime() + 24 * 60 * 60 * 1000);
-    run(
-      'INSERT INTO sessions (token, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)',
-      token,
-      user.id,
-      now.toISOString(),
-      expires.toISOString()
-    );
-    return sendJson(res, 200, {
-      user: publicUser(user),
-      portal: `${user.role}-portal.html`,
-    }, {
-      'Set-Cookie': `${COOKIE_NAME}=${encodeURIComponent(token)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=86400${IS_PROD ? "; Secure" : ""}`,
-    });
+    // may ask for an emailed code (admins) and/or a new password first
+    const step = await security.afterPassword(req, user, password, publicUser);
+    return sendJson(res, step.status, step.body, step.headers || {});
   }
 
   if (req.method === 'POST' && url.pathname === '/api/logout') {
     const token = parseCookies(req)[COOKIE_NAME];
+    const leaving = token && one('SELECT u.id, u.name, u.role FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token = ?', token);
+    if (leaving) security.audit(req, leaving, 'Signed out');
     if (token) run('DELETE FROM sessions WHERE token = ?', token);
     return sendJson(res, 200, { ok: true }, {
       'Set-Cookie': `${COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0${IS_PROD ? "; Secure" : ""}`,
@@ -3180,7 +4338,93 @@ async function handleApi(req, res, url) {
     if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
       return sendJson(res, 400, { error: 'Enter a valid email address' });
     }
+    if (email !== String(user.email || '').toLowerCase()) {
+      if (!verifyPassword(String(body.currentPassword || ''), user.password)) {
+        return sendJson(res, 400, { error: 'Enter your current password to change your email address', needPassword: true });
+      }
+      security.emailChanged(req, user, user.email, email);
+    }
     run('UPDATE users SET email = ? WHERE id = ?', email, user.id);
+    return sendJson(res, 200, { ok: true, user: publicUser(one('SELECT * FROM users WHERE id = ?', user.id)) });
+  }
+
+  if (req.method === 'PUT' && url.pathname === '/api/account/profile') {
+    const user = requireUser(req, res);
+    if (!user) return;
+    const body = await readJson(req);
+    const isStudent = user.role === 'student';
+    const isoDate = (v, label) => {
+      const d = cleanText(v);
+      if (d && !/^\d{4}-\d{2}-\d{2}$/.test(d)) throw new Error(`${label} must be a valid date`);
+      return d;
+    };
+    let dob, doa;
+    try {
+      dob = isoDate(body.dob, 'Date of birth');
+      doa = isStudent ? '' : isoDate(body.dateOfAppointment, 'Date of appointment');
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message });
+    }
+    const name = cleanText(body.name).replace(/\s+/g, ' ');
+    const gender = cleanText(body.gender);
+    const bloodGroup = cleanText(body.bloodGroup);
+    const email = cleanText(body.email).toLowerCase();
+    const phone = cleanText(body.phone);
+    if (!isStudent && !name) return sendJson(res, 400, { error: 'Name is required' });
+    if (gender && !PROFILE_GENDERS.includes(gender)) return sendJson(res, 400, { error: 'Choose a valid gender' });
+    if (bloodGroup && !PROFILE_BLOOD_GROUPS.includes(bloodGroup)) return sendJson(res, 400, { error: 'Choose a valid blood group' });
+    if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return sendJson(res, 400, { error: 'Enter a valid email address' });
+    if (phone && !/^\+?[0-9 ()-]{7,20}$/.test(phone)) return sendJson(res, 400, { error: 'Enter a valid phone number' });
+    // The email receives sign-in codes and reset links, so changing it needs the password
+    const emailChanged = email !== String(user.email || '').toLowerCase();
+    if (emailChanged && !verifyPassword(String(body.currentPassword || ''), user.password)) {
+      return sendJson(res, 400, { error: body.currentPassword ? 'Current password is incorrect' : 'Enter your current password to change your email address', needPassword: true });
+    }
+
+    // Pupils' photos print on their result sheets, so only the school sets them
+    // (Student Directory → Upload Photos / the pupil's record).
+    if (isStudent && body.photoDataUrl) {
+      return sendJson(res, 403, { error: 'Your photo is set by the school. Ask the school office to change it.' });
+    }
+    let photoPath = null;
+    let signaturePath = null;
+    try {
+      if (body.photoDataUrl) photoPath = saveDataUrl(body.photoDataUrl, `photo-${user.id}`);
+      if (body.signatureDataUrl) signaturePath = saveDataUrl(body.signatureDataUrl, `signature-${user.id}`);
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message });
+    }
+
+    db.exec('BEGIN');
+    try {
+      run(
+        `UPDATE users SET dob = ?, date_of_appointment = ?, religion = ?, blood_group = ?, address = ?, phone = ?, email = ?
+         WHERE id = ?`,
+        dob, doa, cleanText(body.religion), bloodGroup, cleanText(body.address), phone, email, user.id
+      );
+      if (signaturePath) run('UPDATE users SET signature_path = ? WHERE id = ?', signaturePath, user.id);
+      if (signaturePath && user.role === 'admin' && !financeAccess.isFinanceUser(user)) setMeta('head_signature_path', signaturePath);
+      if (isStudent) {
+        // Name stays admin-controlled for pupils (it prints on official results).
+        if (gender) run('UPDATE students SET gender = ? WHERE id = ?', gender === 'Female' ? 'F' : 'M', user.id);
+        const [y, m, d] = dob ? dob.split('-') : [];
+        setMeta(`student_dob_${user.id}`, dob ? `${d}/${m}/${y}` : '');
+      } else {
+        // "Mr. Emeka Obi" → greets as "Mr. Obi", avatar "EO".
+        const parts = name.split(' ');
+        const hasTitle = parts.length > 1 && STAFF_TITLES.includes(parts[0].replace(/\.$/, '').toLowerCase());
+        const rest = hasTitle ? parts.slice(1) : parts;
+        const firstName = hasTitle ? `${parts[0]} ${rest[rest.length - 1]}` : rest[0];
+        const initials = (rest.length > 1 ? rest[0][0] + rest[rest.length - 1][0] : rest[0][0]).toUpperCase();
+        run('UPDATE users SET name = ?, first_name = ?, initials = ?, gender = ? WHERE id = ?', name, firstName, initials, gender, user.id);
+        if (photoPath) run('UPDATE users SET photo_path = ? WHERE id = ?', photoPath, user.id);
+      }
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+    if (emailChanged) security.emailChanged(req, user, user.email, email);
     return sendJson(res, 200, { ok: true, user: publicUser(one('SELECT * FROM users WHERE id = ?', user.id)) });
   }
 
@@ -3193,10 +4437,94 @@ async function handleApi(req, res, url) {
     if (!verifyPassword(currentPassword, user.password)) {
       return sendJson(res, 401, { error: 'Current password is incorrect' });
     }
-    if (newPassword.length < 4) {
-      return sendJson(res, 400, { error: 'New password must be at least 4 characters' });
+    const problem = security.passwordProblem(newPassword, user);
+    if (problem) return sendJson(res, 400, { error: problem });
+    // keeps this session; signs the account out everywhere else
+    security.setOwnPassword(user.id, newPassword, parseCookies(req)[COOKIE_NAME]);
+    return sendJson(res, 200, { ok: true });
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/account/signature') {
+    const user = requireUser(req, res);
+    if (!user) return;
+    const body = await readJson(req);
+    if (user.role === 'student') return sendJson(res, 403, { error: 'Only staff can add a signature' });
+    const dataUrl = cleanText(body.dataUrl);
+    if (!dataUrl) return sendJson(res, 400, { error: 'Signature image is required' });
+    let stored;
+    try {
+      stored = saveDataUrl(dataUrl, `signature-${user.id}`);
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message });
     }
-    run('UPDATE users SET password = ? WHERE id = ?', hashPassword(newPassword), user.id);
+    run('UPDATE users SET signature_path = ? WHERE id = ?', stored, user.id);
+    // The admin's signature is the Head of School signature on result sheets.
+    if (user.role === 'admin' && !financeAccess.isFinanceUser(user)) setMeta('head_signature_path', stored);
+    return sendJson(res, 200, { ok: true, signaturePath: stored });
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/forgot-password') {
+    const body = await readJson(req);
+    const id = String(body.id || '').trim().toUpperCase();
+    const genericMessage = 'If that ID or email matches an account with an email address on file, a reset link has been sent to it.';
+    if (!id) return sendJson(res, 400, { error: 'Enter your ID or email address' });
+
+    if (security.ipBlocked(req)) return sendJson(res, 429, { error: 'Too many attempts from this network. Please try again later.' });
+    const rateKey = `FORGOT-${id}`;
+    const rateLimit = loginRateLimitStatus(rateKey);
+    if (!rateLimit.allowed) {
+      return sendJson(res, 429, { error: rateLimit.message });
+    }
+
+    // ID, Reg. No. or email; an email shared by several accounts gets the generic reply
+    const found = findSignInAccounts(body.id);
+    const user = found.length === 1 ? found[0] : null;
+    if (!user || !user.email || user.role === 'staff') {
+      recordFailedLogin(rateKey);
+      return sendJson(res, 200, { ok: true, message: genericMessage });
+    }
+    resetLoginAttempts(rateKey);
+
+    const token = crypto.randomBytes(32).toString('hex');
+    const expires = new Date(Date.now() + 30 * 60 * 1000).toISOString();
+    run('UPDATE users SET reset_token = ?, reset_token_expires = ? WHERE id = ?', token, expires, user.id);
+
+    const config = smtpConfigStatus();
+    if (config.configured) {
+      const proto = req.headers['x-forwarded-proto'] || 'https';
+      const link = `${proto}://${req.headers.host}/reset-password?token=${token}`;
+      const message = [
+        `From: ${config.from}`,
+        `To: ${user.email}`,
+        "Subject: Reset your Unique Children's School password",
+        'MIME-Version: 1.0',
+        'Content-Type: text/plain; charset=utf-8',
+        '',
+        `Hello,\r\n\r\nA password reset was requested for account ${user.id}. Click the link below to set a new password. This link expires in 30 minutes.\r\n\r\n${link}\r\n\r\nIf you did not request this, you can safely ignore this email.\r\n\r\nRegards,\r\nUnique Children School`,
+      ].join('\r\n');
+      smtpSend({
+        host: config.host, port: config.port,
+        user: process.env.SMTP_USER || '', pass: process.env.SMTP_PASS || '',
+        from: config.from, to: user.email, message,
+      }).catch(() => {});
+    }
+    return sendJson(res, 200, { ok: true, message: genericMessage });
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/reset-password') {
+    const body = await readJson(req);
+    const token = String(body.token || '').trim();
+    const newPassword = String(body.newPassword || '');
+    if (!token) return sendJson(res, 400, { error: 'Missing reset token' });
+    const user = one('SELECT * FROM users WHERE reset_token = ?', token);
+    if (!user || !user.reset_token_expires || new Date(user.reset_token_expires) < new Date()) {
+      return sendJson(res, 400, { error: 'This reset link is invalid or has expired. Request a new one.' });
+    }
+    const problem = security.passwordProblem(newPassword, user);
+    if (problem) return sendJson(res, 400, { error: problem });
+    security.setOwnPassword(user.id, newPassword);
+    run('UPDATE users SET reset_token = NULL, reset_token_expires = NULL WHERE id = ?', user.id);
+    security.audit(req, user, 'Reset password from emailed link');
     return sendJson(res, 200, { ok: true });
   }
 
@@ -3208,6 +4536,8 @@ async function handleApi(req, res, url) {
     const target = one('SELECT id, role FROM users WHERE id = ?', targetId);
     if (!target) return sendJson(res, 404, { error: 'Account not found' });
     if (targetId === admin.id) return sendJson(res, 400, { error: "You can't deactivate your own account" });
+    const guard = adminGuard(admin, targetId);
+    if (guard) return sendJson(res, 403, { error: guard });
     const body = await readJson(req);
     const active = body.active ? 1 : 0;
     run('UPDATE users SET active = ? WHERE id = ?', active, targetId);
@@ -3281,6 +4611,74 @@ async function handleApi(req, res, url) {
     return sendJson(res, 200, { records: all(sql, ...params) });
   }
 
+  // ── CLASS TEACHER ATTENDANCE ─────────────────────────────────────────
+  // The class teacher types how many days each pupil missed, for mid-term or
+  // end of term; the report sheet prints these numbers. Only the
+  // attendance_summaries table is written: no result, score or report data.
+  if (url.pathname === '/api/teacher/attendance-summary') {
+    const user = requireUser(req, res, 'teacher');
+    if (!user) return;
+    const src = req.method === 'POST' ? await readJson(req) : Object.fromEntries(url.searchParams);
+    const classCode = cleanText(src.classCode).toUpperCase();
+    const examType = cleanText(src.examType);
+    if (!classCode) return sendJson(res, 400, { error: 'Choose a class' });
+    if (!EXAM_TYPES.includes(examType)) return sendJson(res, 400, { error: 'Choose mid-term or end of term' });
+    if (!teacherContexts(user.id).some(c => c.teacherType === 'class_teacher' && c.classCode === classCode)) {
+      return sendJson(res, 403, { error: 'Only the class teacher can fill in attendance for this class' });
+    }
+    const academic = activeAcademic();
+    const students = studentRowsForClass(classCode).map(s => ({ id: s.id, name: s.name, classArmName: s.classArmName || '' }));
+
+    if (req.method === 'GET') {
+      const saved = all(
+        `SELECT student_id AS studentId, school_days AS schoolDays, days_absent AS daysAbsent, updated_at AS updatedAt
+         FROM attendance_summaries WHERE academic_id = ? AND exam_type = ? AND student_id IN (SELECT id FROM students WHERE class_code = ?)`,
+        academic.id, examType, classCode
+      );
+      const today = isoDate(new Date());
+      return sendJson(res, 200, {
+        students,
+        saved,
+        // a suggestion from the school calendar: up to today for mid-term, the whole term for end of term
+        suggestedSchoolDays: computeSchoolDays(academic.id, examType === 'Final Exam' ? null : today),
+      });
+    }
+
+    if (req.method === 'POST') {
+      const schoolDays = Number(src.schoolDays);
+      if (!Number.isInteger(schoolDays) || schoolDays < 1 || schoolDays > 200) return sendJson(res, 400, { error: 'Days school opened must be a whole number from 1 to 200' });
+      const inClass = new Set(students.map(s => s.id));
+      const rows = [];
+      for (const r of Array.isArray(src.records) ? src.records : []) {
+        const studentId = cleanText(r.studentId).toUpperCase();
+        if (!inClass.has(studentId)) continue;
+        const daysAbsent = Number(r.daysAbsent);
+        if (!Number.isInteger(daysAbsent) || daysAbsent < 0 || daysAbsent > schoolDays) {
+          return sendJson(res, 400, { error: `Days absent must be a whole number from 0 to ${schoolDays}` });
+        }
+        rows.push({ studentId, daysAbsent });
+      }
+      if (!rows.length) return sendJson(res, 400, { error: 'No attendance to save' });
+      const updatedAt = new Date().toISOString();
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        rows.forEach(r => run(
+          `INSERT INTO attendance_summaries (academic_id, student_id, exam_type, school_days, days_absent, updated_by, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(academic_id, student_id, exam_type) DO UPDATE SET
+             school_days = excluded.school_days, days_absent = excluded.days_absent,
+             updated_by = excluded.updated_by, updated_at = excluded.updated_at`,
+          academic.id, r.studentId, examType, schoolDays, r.daysAbsent, user.id, updatedAt
+        ));
+        db.exec('COMMIT');
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
+      return sendJson(res, 200, { ok: true, saved: rows.length });
+    }
+  }
+
   if (req.method === 'GET' && url.pathname === '/api/teacher/result-contexts') {
     const user = requireUser(req, res, 'teacher');
     if (!user) return;
@@ -3313,7 +4711,7 @@ async function handleApi(req, res, url) {
     const assignment = assignmentForTeacher(contextId, user.id);
     if (!assignment) return sendJson(res, 403, { error: 'This result context is not assigned to you' });
     return sendJson(res, 200, {
-      result: resultPayload(contextId, examType),
+      result: { ...resultPayload(contextId, examType), published: resultIsPublished(assignment.class_code, examType) },
     });
   }
 
@@ -3352,6 +4750,7 @@ async function handleApi(req, res, url) {
     }
     const student = one('SELECT id FROM students WHERE id = ? AND class_code = ?', studentId, assignment.class_code);
     if (!student) return sendJson(res, 400, { error: `Student ${studentId} is not in ${assignment.class_code}` });
+    if (resultIsPublished(assignment.class_code, examType)) return sendJson(res, 409, { error: RESULT_LOCKED_MESSAGE });
 
     let values;
     try {
@@ -3395,63 +4794,6 @@ async function handleApi(req, res, url) {
   }
 
   // ── CLASS TEACHER'S COMMENT (per student, per exam) ─────────────────────
-  if (req.method === 'GET' && url.pathname === '/api/teacher/report-comments') {
-    const user = requireUser(req, res, 'teacher');
-    if (!user) return;
-    const contextId = url.searchParams.get('contextId');
-    const examType = url.searchParams.get('examType');
-    if (!contextId || !validateExamType(examType)) {
-      return sendJson(res, 400, { error: 'Valid contextId and examType are required' });
-    }
-    const assignment = assignmentForTeacher(contextId, user.id);
-    if (!assignment) return sendJson(res, 403, { error: 'This class is not assigned to you' });
-    if (assignment.teacher_type !== 'class_teacher') {
-      return sendJson(res, 403, { error: 'Only class teachers can write result comments' });
-    }
-    const academic = activeAcademic();
-    const rows = all(
-      `SELECT student_id AS studentId, teacher_comment AS comment, updated_at AS updatedAtIso
-       FROM report_comments WHERE academic_id = ? AND class_code = ? AND exam_type = ?`,
-      academic.id, assignment.class_code, examType
-    );
-    const comments = {};
-    rows.forEach(row => {
-      comments[row.studentId] = { comment: row.comment || '', updatedAt: formatSavedAt(row.updatedAtIso) };
-    });
-    return sendJson(res, 200, { comments });
-  }
-
-  if (req.method === 'POST' && url.pathname === '/api/teacher/report-comments') {
-    const user = requireUser(req, res, 'teacher');
-    if (!user) return;
-    const body = await readJson(req);
-    const contextId = Number(body.contextId);
-    const examType = cleanText(body.examType);
-    const studentId = cleanText(body.studentId).toUpperCase();
-    const comment = cleanText(body.comment);
-    if (!contextId || !validateExamType(examType) || !studentId) {
-      return sendJson(res, 400, { error: 'Student, class context, and exam type are required' });
-    }
-    const assignment = assignmentForTeacher(contextId, user.id);
-    if (!assignment) return sendJson(res, 403, { error: 'This class is not assigned to you' });
-    if (assignment.teacher_type !== 'class_teacher') {
-      return sendJson(res, 403, { error: 'Only class teachers can write result comments' });
-    }
-    const student = one('SELECT id FROM students WHERE id = ? AND class_code = ?', studentId, assignment.class_code);
-    if (!student) return sendJson(res, 400, { error: `Student ${studentId} is not in ${assignment.class_code}` });
-
-    const academic = activeAcademic();
-    const updatedAt = new Date().toISOString();
-    run(
-      `INSERT INTO report_comments (academic_id, student_id, class_code, exam_type, teacher_comment, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?)
-       ON CONFLICT(academic_id, student_id, class_code, exam_type) DO UPDATE SET
-         teacher_comment = excluded.teacher_comment, updated_at = excluded.updated_at`,
-      academic.id, studentId, assignment.class_code, examType, comment || null, updatedAt
-    );
-    return sendJson(res, 200, { ok: true, comment, updatedAt: formatSavedAt(updatedAt) });
-  }
-
   if (req.method === 'POST' && url.pathname === '/api/teacher/results') {
     const user = requireUser(req, res, 'teacher');
     if (!user) return;
@@ -3465,6 +4807,7 @@ async function handleApi(req, res, url) {
     }
     const assignment = assignmentForTeacher(contextId, user.id);
     if (!assignment) return sendJson(res, 403, { error: 'This result context is not assigned to you' });
+    if (resultIsPublished(assignment.class_code, examType)) return sendJson(res, 409, { error: RESULT_LOCKED_MESSAGE });
     if (!incoming.length) return sendJson(res, 400, { error: 'At least one result entry is required' });
 
     let entries;
@@ -3565,11 +4908,7 @@ async function handleApi(req, res, url) {
       return sendJson(res, 400, { error: 'Student is not in this class' });
     }
     const academic = activeAcademic();
-    const published = one(
-      `SELECT id FROM report_publications WHERE academic_id = ? AND class_code = ? AND exam_type = ? LIMIT 1`,
-      academic.id, assignment.class_code, examType
-    );
-    if (published) return sendJson(res, 409, { error: 'Unpublish this result before editing student scores' });
+    if (resultIsPublished(assignment.class_code, examType)) return sendJson(res, 409, { error: RESULT_LOCKED_MESSAGE });
 
     const existingBatch = one(
       'SELECT id FROM result_batches WHERE academic_id = ? AND assignment_id = ? AND exam_type = ?',
@@ -3804,6 +5143,26 @@ async function handleApi(req, res, url) {
     });
   }
 
+  // ── CBT online or at school ──────────────────────────────────────────
+  // "Allow CBT exams online" (Offline CBT (LAN) page, super admins): off by default,
+  // so a paper set to Live online by mistake still can't be written at home. Exam
+  // servers always run exams, whatever it says.
+  if (url.pathname === '/api/admin/cbt/online-setting') {
+    const user = requireUser(req, res, 'admin');
+    if (!user) return;
+    const canChange = ['owner', 'super'].includes(adminLevel(user));
+    if (req.method === 'GET') return sendJson(res, 200, { allowed: cbtOnlineAllowed(), canChange, changedAt: valueFromMeta('cbt_online_changed_at', ''), changedBy: valueFromMeta('cbt_online_changed_by', '') });
+    if (req.method === 'PUT') {
+      if (!canChange) return sendJson(res, 403, { error: 'Only a super admin can change where exams are written' });
+      const allowed = !!(await readJson(req)).allowed;
+      setMeta('cbt_online_allowed', allowed ? '1' : '');
+      setMeta('cbt_online_changed_at', new Date().toISOString());
+      setMeta('cbt_online_changed_by', user.name || user.id);
+      security.audit(req, user, allowed ? 'Allowed CBT exams online' : 'Stopped CBT exams online');
+      return sendJson(res, 200, { ok: true, allowed });
+    }
+  }
+
   // ── STUDENT: CBT (take scheduled computer-based tests) ──────────────
   // Only Multiple Choice questions are ever served here — Fill-in-the-Gap
   // and Theory questions exist in the bank for paper-based use but have no
@@ -3819,9 +5178,8 @@ async function handleApi(req, res, url) {
              ss.exam_time AS examTime, ss.status,
              sub.id AS subjectId, sub.name AS subjectName,
              sc.title AS scheduleTitle, sc.session_label AS sessionLabel, sc.term_label AS termLabel,
-             (SELECT COUNT(*) FROM cbt_questions q
-                WHERE q.class_code = ss.class_code AND q.subject_id = ss.subject_id
-                  AND q.question_type = 'Multiple Choice Question' AND q.vetted = 1 AND q.archived = 0) AS questionCount,
+             (SELECT COUNT(*) FROM cbt_questions q WHERE ${paperQuestionSql()}) AS questionCount,
+             (SELECT COALESCE(SUM(q.marks), 0) FROM cbt_questions q WHERE ${paperQuestionSql()}) AS paperMarks,
              a.id AS attemptId, a.started_at AS startedAt, a.submitted_at AS submittedAt,
              sc2.score, sc2.total_marks AS totalMarks
       FROM cbt_schedule_subjects ss
@@ -3833,8 +5191,19 @@ async function handleApi(req, res, url) {
       ORDER BY ss.id DESC
     `, student.id, student.id, student.classCode);
 
+    // Admin "Instruction Sets" that apply to this pupil: for their class (or
+    // all classes) and for this subject (or all subjects).
+    const instructionSets = all(
+      `SELECT title, instructions, subject_id AS subjectId FROM cbt_instruction_sets
+       WHERE class_code IS NULL OR class_code = ? ORDER BY id`,
+      student.classCode
+    );
     const exams = rows.map(row => ({
       id: row.id,
+      instructions: instructionSets
+        .filter(set => set.subjectId == null || set.subjectId === row.subjectId)
+        .map(set => ({ title: set.title, text: set.instructions })),
+      paperMarks: row.paperMarks,
       subjectName: row.subjectName,
       scheduleTitle: row.scheduleTitle,
       sessionLabel: row.sessionLabel,
@@ -3848,7 +5217,7 @@ async function handleApi(req, res, url) {
       score: row.submittedAt ? row.score : null,
       totalMarks: row.submittedAt ? row.totalMarks : null,
     }));
-    return sendJson(res, 200, { student: { id: student.id, name: student.name, classLabel: student.classLabel }, exams });
+    return sendJson(res, 200, { student: { id: student.id, name: student.name, classLabel: student.classLabel }, exams, onlineAllowed: cbtOnlineAllowed() });
   }
 
   const cbtStartMatch = url.pathname.match(/^\/api\/student\/cbt\/exams\/(\d+)\/start$/);
@@ -3868,6 +5237,8 @@ async function handleApi(req, res, url) {
     let attempt = one('SELECT id, started_at AS startedAt, submitted_at AS submittedAt FROM cbt_attempts WHERE schedule_subject_id = ? AND student_id = ?', scheduleSubjectId, student.id);
     if (attempt?.submittedAt) return sendJson(res, 409, { error: 'You have already submitted this exam' });
     if (!attempt) {
+      // online exams switched off: no new paper starts here (one already started can finish)
+      if (!cbtOnlineAllowed()) return sendJson(res, 403, { error: CBT_AT_SCHOOL, atSchool: true });
       if (ss.status !== 'live') return sendJson(res, 400, { error: 'This exam is not currently open' });
       const inserted = run(
         'INSERT INTO cbt_attempts (schedule_subject_id, student_id, started_at) VALUES (?, ?, ?)',
@@ -3876,13 +5247,7 @@ async function handleApi(req, res, url) {
       attempt = { id: Number(inserted.lastInsertRowid), startedAt: new Date().toISOString(), submittedAt: null };
     }
 
-    const questions = all(
-      `SELECT id, question_text AS questionText, marks, options
-       FROM cbt_questions
-       WHERE class_code = ? AND subject_id = ? AND question_type = 'Multiple Choice Question' AND vetted = 1 AND archived = 0
-       ORDER BY id`,
-      ss.classCode, ss.subjectId
-    ).map(q => {
+    const questions = paperQuestionRows(scheduleSubjectId).map(q => {
       let options = [];
       try { options = q.options ? JSON.parse(q.options) : []; } catch { options = []; }
       return { id: q.id, questionText: q.questionText, marks: q.marks, options: options.map(o => o.text) };
@@ -3895,6 +5260,7 @@ async function handleApi(req, res, url) {
       startedAt: attempt.startedAt,
       durationMinutes: ss.durationMinutes,
       deadline,
+      serverTime: new Date().toISOString(), // the exam is timed by this clock, not the device's
       questions,
       answers,
     });
@@ -3917,15 +5283,17 @@ async function handleApi(req, res, url) {
     if (!attempt) return sendJson(res, 400, { error: 'Start the exam before answering' });
     if (attempt.submittedAt) return sendJson(res, 409, { error: 'This exam has already been submitted' });
     const deadline = new Date(attempt.startedAt).getTime() + ss.durationMinutes * 60000;
-    if (Date.now() > deadline) return sendJson(res, 410, { error: 'Time is up for this exam' });
+    // answers picked before time ran out may arrive a little late after a network blip
+    if (Date.now() > deadline + 120000) return sendJson(res, 410, { error: 'Time is up for this exam' });
     if (!one('SELECT id FROM cbt_questions WHERE id = ?', questionId)) {
       return sendJson(res, 400, { error: 'Question not found' });
     }
-    run(
-      `INSERT INTO cbt_attempt_answers (attempt_id, question_id, selected_option) VALUES (?, ?, ?)
-       ON CONFLICT(attempt_id, question_id) DO UPDATE SET selected_option = excluded.selected_option`,
-      attempt.id, questionId, selectedOption
-    );
+    try {
+      await saveAnswer(attempt.id, questionId, selectedOption);
+    } catch (err) {
+      if (err.submitted) return sendJson(res, 409, { error: 'This exam has already been submitted' });
+      throw err;
+    }
     return sendJson(res, 200, { ok: true });
   }
 
@@ -3942,46 +5310,8 @@ async function handleApi(req, res, url) {
     if (!attempt) return sendJson(res, 400, { error: 'You have not started this exam' });
     if (attempt.submittedAt) return sendJson(res, 409, { error: 'This exam has already been submitted' });
 
-    const questions = all(
-      `SELECT id, marks, options FROM cbt_questions
-       WHERE class_code = ? AND subject_id = ? AND question_type = 'Multiple Choice Question' AND vetted = 1 AND archived = 0`,
-      ss.classCode, ss.subjectId
-    );
-    const answered = new Map(
-      all('SELECT question_id AS questionId, selected_option AS selectedOption FROM cbt_attempt_answers WHERE attempt_id = ?', attempt.id)
-        .map(a => [a.questionId, a.selectedOption])
-    );
-    let score = 0;
-    let totalMarks = 0;
-    let questionsAttempted = 0;
-    questions.forEach(q => {
-      totalMarks += Number(q.marks) || 0;
-      const selected = answered.get(q.id);
-      if (selected === undefined || selected === null) return;
-      questionsAttempted += 1;
-      let options = [];
-      try { options = q.options ? JSON.parse(q.options) : []; } catch { options = []; }
-      if (options[selected]?.correct) score += Number(q.marks) || 0;
-    });
-
-    db.exec('BEGIN');
-    try {
-      run('UPDATE cbt_attempts SET submitted_at = ? WHERE id = ?', new Date().toISOString(), attempt.id);
-      run(
-        `INSERT INTO cbt_scores (schedule_subject_id, student_id, score, total_marks, questions_presented, questions_attempted, recorded_by, recorded_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(schedule_subject_id, student_id) DO UPDATE SET
-           score = excluded.score, total_marks = excluded.total_marks,
-           questions_presented = excluded.questions_presented, questions_attempted = excluded.questions_attempted,
-           recorded_by = excluded.recorded_by, recorded_at = excluded.recorded_at`,
-        scheduleSubjectId, student.id, score, totalMarks, questions.length, questionsAttempted, student.id, new Date().toISOString()
-      );
-      db.exec('COMMIT');
-    } catch (err) {
-      db.exec('ROLLBACK');
-      throw err;
-    }
-    return sendJson(res, 200, { ok: true, score, totalMarks, questionsPresented: questions.length, questionsAttempted });
+    const result = markCbtAttempt(scheduleSubjectId, student.id, attempt.id, student.id);
+    return sendJson(res, 200, { ok: true, ...result });
   }
 
   if (req.method === 'GET' && url.pathname === '/api/student/results') {
@@ -4062,7 +5392,8 @@ async function handleApi(req, res, url) {
   if (req.method === 'GET' && url.pathname === '/api/admin/result-setup') {
     const user = requireUser(req, res, 'admin');
     if (!user) return;
-    return sendJson(res, 200, adminSetupPayload());
+    const payload = adminSetupPayload();
+    return sendJson(res, 200, financeAccess.isFinanceUser(user) ? financeAccess.trimSetupForFinance(payload) : payload);
   }
 
   if (req.method === 'GET' && url.pathname === '/api/admin/skills') {
@@ -4171,6 +5502,7 @@ async function handleApi(req, res, url) {
       academic.id, classCode, examType
     );
     const batchMap = new Map(batches.map(batch => [Number(batch.id), batch]));
+    const subjectIds = new Set(all('SELECT id FROM subjects').map(row => row.id));
     const studentIds = new Set(all('SELECT id FROM students WHERE class_code = ?', classCode).map(row => row.id));
     const caMax = examType === 'Final Exam' ? 30 : 40;
     const examMax = 70;
@@ -4181,17 +5513,19 @@ async function handleApi(req, res, url) {
     const cleaned = [];
     try {
       incoming.forEach(entry => {
-        const batchId = Number(entry.batchId);
+        const batchId = Number(entry.batchId) || null;
+        const subjectId = Number(entry.subjectId) || null;
         const studentId = cleanText(entry.studentId).toUpperCase();
-        const batch = batchMap.get(batchId);
-        if (!batch) throw new Error('One or more score rows do not belong to this class and exam');
+        if (batchId ? !batchMap.get(batchId) : !subjectIds.has(subjectId)) {
+          throw new Error('One or more score rows do not belong to this class and exam');
+        }
         if (!studentIds.has(studentId)) throw new Error(`Student ${studentId} is not in this class`);
         const ca = cleanScore(entry.ca, 'CA score', caMax);
         const exam = examType === 'Final Exam' ? cleanScore(entry.exam, 'Exam score', examMax) : null;
         const total = ca === null || (examType === 'Final Exam' && exam === null)
           ? null
           : ca + (examType === 'Final Exam' ? exam : 0);
-        cleaned.push({ batchId, studentId, ca, exam, total });
+        cleaned.push({ batchId, subjectId, studentId, ca, exam, total });
       });
     } catch (err) {
       return sendJson(res, 400, { error: err.message });
@@ -4199,6 +5533,9 @@ async function handleApi(req, res, url) {
 
     db.exec('BEGIN');
     try {
+      cleaned.forEach(entry => {
+        if (!entry.batchId) entry.batchId = batchForAdminEntry(academic, classCode, entry.subjectId, examType, user.id);
+      });
       cleaned.forEach(entry => run(
         `INSERT INTO result_entries (batch_id, student_id, ca_score, exam_score, total_score)
          VALUES (?, ?, ?, ?, ?)
@@ -4231,12 +5568,27 @@ async function handleApi(req, res, url) {
     const user = requireUser(req, res, 'admin');
     if (!user) return;
     const body = await readJson(req);
-    const batchId = Number(body.batchId);
+    let batchId = Number(body.batchId);
     const studentId = cleanText(body.studentId).toUpperCase();
     const field = cleanText(body.field);
     const value = !!body.value;
-    if (!batchId || !studentId || !['absent', 'excluded'].includes(field)) {
-      return sendJson(res, 400, { error: 'Batch, student, and a valid field are required' });
+    if (!studentId || !['absent', 'excluded'].includes(field)) {
+      return sendJson(res, 400, { error: 'Student and a valid field are required' });
+    }
+    // A subject with no scores yet: start its batch (as entering a first score does)
+    if (!batchId) {
+      const classCode = cleanText(body.classCode).toUpperCase();
+      const examType = cleanText(body.examType);
+      const subjectId = Number(body.subjectId);
+      const current = activeAcademic();
+      if (!current || !classCode || !validateExamType(examType) || !one('SELECT id FROM subjects WHERE id = ?', subjectId)) {
+        return sendJson(res, 400, { error: 'Class, exam and subject are required' });
+      }
+      if (resultIsPublished(classCode, examType)) return sendJson(res, 409, { error: 'Unpublish this result before editing student scores' });
+      if (!one('SELECT id FROM students WHERE id = ? AND class_code = ?', studentId, classCode)) {
+        return sendJson(res, 400, { error: 'Student is not in this class' });
+      }
+      batchId = batchForAdminEntry(current, classCode, subjectId, examType, user.id);
     }
     const batch = one(
       'SELECT class_code AS classCode, exam_type AS examType, academic_id AS academicId FROM result_batches WHERE id = ?',
@@ -4275,30 +5627,6 @@ async function handleApi(req, res, url) {
     return sendJson(res, 200, { ok: true, gradebook: adminGradebook(batch.classCode, batch.examType) });
   }
 
-  const batchReviewMatch = url.pathname.match(/^\/api\/admin\/result-batches\/(\d+)$/);
-  if (req.method === 'GET' && batchReviewMatch) {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const batch = adminBatchReview(Number(batchReviewMatch[1]));
-    if (!batch) return sendJson(res, 404, { error: 'Result batch not found' });
-    return sendJson(res, 200, { batch });
-  }
-
-  const vetMatch = url.pathname.match(/^\/api\/admin\/result-batches\/(\d+)\/vet$/);
-  if (req.method === 'POST' && vetMatch) {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const batch = one('SELECT id FROM result_batches WHERE id = ?', Number(vetMatch[1]));
-    if (!batch) return sendJson(res, 404, { error: 'Result batch not found' });
-    run(
-      'UPDATE result_batches SET vetted_at = ?, vetted_by = ? WHERE id = ?',
-      new Date().toISOString(),
-      user.id,
-      batch.id
-    );
-    return sendJson(res, 200, { ok: true, setup: adminSetupPayload() });
-  }
-
   if (req.method === 'POST' && url.pathname === '/api/admin/reports/publish') {
     const user = requireUser(req, res, 'admin');
     if (!user) return;
@@ -4312,10 +5640,6 @@ async function handleApi(req, res, url) {
     const batches = classBatches(classCode, examType);
     if (!batches.length) {
       return sendJson(res, 400, { error: 'No teacher results have been submitted for that class and exam' });
-    }
-    const unvetted = batches.filter(batch => !batch.vettedAt);
-    if (unvetted.length) {
-      return sendJson(res, 400, { error: `Vet all result batches first: ${unvetted.map(b => b.subjectName).join(', ')}` });
     }
     const students = all(
       `SELECT id, name, parent_email AS parentEmail
@@ -4359,7 +5683,7 @@ async function handleApi(req, res, url) {
         student.id,
         classCode,
         examType,
-        path.relative(ROOT, pdfPath).replace(/\\/g, '/'),
+        path.relative(DATA_DIR, pdfPath).replace(/\\/g, '/'),
         student.parentEmail || '',
         mail.status,
         mail.error || '',
@@ -4429,6 +5753,154 @@ async function handleApi(req, res, url) {
     return res.end(pdfBytes);
   }
 
+  // Class Result Checker → "Send to Email": generates the pupil's report and
+  // emails it to the parent on file, or to any address the admin types in.
+  if (req.method === 'POST' && url.pathname === '/api/admin/reports/email') {
+    const user = requireUser(req, res, 'admin');
+    if (!user) return;
+    const body = await readJson(req);
+    const studentId = cleanText(body.studentId).toUpperCase();
+    const classCode = cleanText(body.classCode).toUpperCase();
+    const examType = cleanText(body.examType);
+    if (!studentId || !classCode || !validateExamType(examType)) {
+      return sendJson(res, 400, { error: 'Student, class, and exam type are required' });
+    }
+    const student = one('SELECT id, name, parent_email AS parentEmail FROM students WHERE id = ? AND class_code = ?', studentId, classCode);
+    if (!student) return sendJson(res, 404, { error: 'Student not found in this class' });
+    const to = cleanText(body.to || student.parentEmail).toLowerCase();
+    if (!to) return sendJson(res, 400, { error: 'No parent email on file for this pupil' });
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(to)) return sendJson(res, 400, { error: 'Enter a valid email address' });
+    let pdfBytes;
+    try {
+      pdfBytes = await generateReportPdf({ studentId, classCode, examType });
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message || 'Could not generate report' });
+    }
+    const mail = await sendParentEmail({ to, studentName: student.name, pdfBytes });
+    if (mail.status !== 'sent') return sendJson(res, 502, { error: mail.error || 'Email could not be sent' });
+    return sendJson(res, 200, { ok: true, to });
+  }
+
+  // Class Result Checker bulk view: every pupil in the class (with or without
+  // scores yet) as on-screen report sheet data.
+  if (req.method === 'GET' && url.pathname === '/api/admin/reports/class-sheets') {
+    const user = requireUser(req, res, 'admin');
+    if (!user) return;
+    const classCode = cleanText(url.searchParams.get('classCode')).toUpperCase();
+    const examType = cleanText(url.searchParams.get('examType'));
+    const classArmId = Number(url.searchParams.get('classArmId')) || null;
+    if (!classCode || !validateExamType(examType)) {
+      return sendJson(res, 400, { error: 'Class and exam type are required' });
+    }
+    if (!activeAcademic()) return sendJson(res, 400, { error: 'No active academic term' });
+    return sendJson(res, 200, { sheets: classSheets(classCode, examType, classArmId) });
+  }
+
+  if (req.method === 'GET' && url.pathname === '/api/teacher/reports/class-sheets') {
+    const user = requireUser(req, res, 'teacher');
+    if (!user) return;
+    const classCode = cleanText(url.searchParams.get('classCode')).toUpperCase();
+    const examType = cleanText(url.searchParams.get('examType'));
+    const classArmId = Number(url.searchParams.get('classArmId')) || null;
+    if (!classCode || !validateExamType(examType)) return sendJson(res, 400, { error: 'Class and exam type are required' });
+    if (!isClassTeacherOf(user.id, classCode)) return sendJson(res, 403, { error: 'You are not the class teacher for this class' });
+    if (!activeAcademic()) return sendJson(res, 400, { error: 'No active academic term' });
+    return sendJson(res, 200, { sheets: classSheets(classCode, examType, classArmId) });
+  }
+
+  // Class Result Checker → "Print all Results": every pupil's report in one PDF.
+  if (req.method === 'GET' && url.pathname === '/api/admin/reports/class-pdf') {
+    const user = requireUser(req, res, 'admin');
+    if (!user) return;
+    const classCode = cleanText(url.searchParams.get('classCode')).toUpperCase();
+    const examType = cleanText(url.searchParams.get('examType'));
+    const classArmId = Number(url.searchParams.get('classArmId')) || null;
+    if (!classCode || !validateExamType(examType)) {
+      return sendJson(res, 400, { error: 'Class and exam type are required' });
+    }
+    const pdfBytes = await classResultsPdf(classCode, examType, classArmId);
+    if (!pdfBytes) return sendJson(res, 404, { error: 'No results recorded for this class and exam' });
+    res.writeHead(200, {
+      'Content-Type': 'application/pdf',
+      'Content-Disposition': `inline; filename="${classCode}-${examType.replace(/[^a-z0-9]+/gi, '_')}-results.pdf"`,
+      'Content-Length': pdfBytes.length,
+    });
+    return res.end(pdfBytes);
+  }
+
+  if (req.method === 'GET' && url.pathname === '/api/teacher/reports/class-pdf') {
+    const user = requireUser(req, res, 'teacher');
+    if (!user) return;
+    const classCode = cleanText(url.searchParams.get('classCode')).toUpperCase();
+    const examType = cleanText(url.searchParams.get('examType'));
+    const classArmId = Number(url.searchParams.get('classArmId')) || null;
+    if (!classCode || !validateExamType(examType)) return sendJson(res, 400, { error: 'Class and exam type are required' });
+    if (!isClassTeacherOf(user.id, classCode)) return sendJson(res, 403, { error: 'You are not the class teacher for this class' });
+    const pdfBytes = await classResultsPdf(classCode, examType, classArmId);
+    if (!pdfBytes) return sendJson(res, 404, { error: 'No results recorded for this class and exam' });
+    res.writeHead(200, {
+      'Content-Type': 'application/pdf',
+      'Content-Disposition': `inline; filename="${classCode}-${examType.replace(/[^a-z0-9]+/gi, '_')}-results.pdf"`,
+      'Content-Length': pdfBytes.length,
+    });
+    return res.end(pdfBytes);
+  }
+
+  // Grading scale + comments bank, read-only, for the class teacher's
+  // Review Results and Class Comments pages.
+  if (req.method === 'GET' && url.pathname === '/api/teacher/grade-scale') {
+    const user = requireUser(req, res, 'teacher');
+    if (!user) return;
+    return sendJson(res, 200, { gradeScale });
+  }
+
+  if (req.method === 'GET' && url.pathname === '/api/teacher/comment-bank') {
+    const user = requireUser(req, res, 'teacher');
+    if (!user) return;
+    return sendJson(res, 200, {
+      comments: all('SELECT id, min_score AS min, max_score AS max, comment AS text FROM comment_bank ORDER BY min_score DESC'),
+    });
+  }
+
+  // Class Comments page: save many pupils' class-teacher comments at once.
+  if (req.method === 'POST' && url.pathname === '/api/teacher/class-comments') {
+    const user = requireUser(req, res, 'teacher');
+    if (!user) return;
+    const body = await readJson(req);
+    const classCode = cleanText(body.classCode).toUpperCase();
+    const examType = cleanText(body.examType);
+    const items = Array.isArray(body.comments) ? body.comments : [];
+    if (!classCode || !validateExamType(examType)) return sendJson(res, 400, { error: 'Class and exam type are required' });
+    if (!isClassTeacherOf(user.id, classCode)) return sendJson(res, 403, { error: 'You are not the class teacher for this class' });
+    if (resultIsPublished(classCode, examType)) return sendJson(res, 409, { error: RESULT_LOCKED_MESSAGE });
+    if (!items.length) return sendJson(res, 400, { error: 'No comments to save' });
+    const academic = activeAcademic();
+    if (!academic) return sendJson(res, 400, { error: 'No active academic term' });
+    const updatedAt = new Date().toISOString();
+    db.exec('BEGIN');
+    try {
+      for (const item of items) {
+        const studentId = cleanText(item.studentId).toUpperCase();
+        if (!one('SELECT id FROM students WHERE id = ? AND class_code = ?', studentId, classCode)) {
+          throw new Error(`Student ${studentId} is not in ${classCode}`);
+        }
+        const comment = cleanText(item.comment).slice(0, 500);
+        run(
+          `INSERT INTO report_comments (academic_id, student_id, class_code, exam_type, teacher_comment, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT(academic_id, student_id, class_code, exam_type) DO UPDATE SET
+             teacher_comment = excluded.teacher_comment, updated_at = excluded.updated_at`,
+          academic.id, studentId, classCode, examType, comment || null, updatedAt
+        );
+      }
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      return sendJson(res, 400, { error: err.message });
+    }
+    return sendJson(res, 200, { ok: true, saved: items.length, updatedAt: formatSavedAt(updatedAt) });
+  }
+
   // Same preview as the admin route above, but scoped to a teacher who is
   // registered as the CLASS TEACHER for this class — not just any teacher
   // with a subject in it, since this is the full multi-subject report.
@@ -4462,6 +5934,340 @@ async function handleApi(req, res, url) {
     return res.end(pdfBytes);
   }
 
+  // ── TEACHER: CBT QUESTION AUTHORING ─────────────────────────────────
+  // A teacher may add/edit/delete any multiple-choice CBT question (whoever
+  // added it) for a class+subject they're assigned to (class_teacher or subject_teacher —
+  // either grants access). Questions go live immediately (no vetting step).
+  if (req.method === 'GET' && url.pathname === '/api/teacher/cbt/context') {
+    const user = requireUser(req, res, 'teacher');
+    if (!user) return;
+    // requireUser returns the database row from sessionUser, which uses the
+    // snake_case users.teacher_type column rather than publicUser's camelCase.
+    const rows = user.teacher_type === 'class_teacher'
+      ? all(
+        `SELECT DISTINCT ta.class_code AS classCode, c.label AS classLabel,
+                ta.subject_id AS subjectId, s.name AS subjectName,
+                ta.teacher_type AS teacherType
+         FROM teacher_assignments ta
+         JOIN classes c ON c.code = ta.class_code
+         JOIN class_subjects cs ON cs.class_code = ta.class_code AND cs.subject_id = ta.subject_id
+         JOIN subjects s ON s.id = cs.subject_id
+         WHERE ta.teacher_id = ? AND ta.teacher_type = 'class_teacher'
+         ORDER BY c.label, s.name`,
+        user.id
+      )
+      : all(
+        `SELECT DISTINCT ta.class_code AS classCode, c.label AS classLabel,
+                ta.subject_id AS subjectId, s.name AS subjectName,
+                ta.teacher_type AS teacherType
+         FROM teacher_assignments ta
+         JOIN classes c ON c.code = ta.class_code
+         JOIN subjects s ON s.id = ta.subject_id
+         WHERE ta.teacher_id = ? AND ta.teacher_type = 'subject_teacher'
+         ORDER BY c.label, s.name`,
+        user.id
+      ).filter(row => !isClassTeacherSubject(row.classCode, row.subjectId));
+    return sendJson(res, 200, { context: rows });
+  }
+
+  function teacherOwnsCbtContext(teacherId, classCode, subjectId) {
+    const teacher = one('SELECT teacher_type AS teacherType FROM users WHERE id = ? AND role = ?', teacherId, 'teacher');
+    const assignment = one(
+      'SELECT id, teacher_type AS teacherType FROM teacher_assignments WHERE teacher_id = ? AND class_code = ? AND subject_id = ? LIMIT 1',
+      teacherId, classCode, subjectId
+    );
+    return !!teacher && !!assignment && teacher.teacherType === assignment.teacherType &&
+      (teacher.teacherType !== 'subject_teacher' || !isClassTeacherSubject(classCode, subjectId));
+  }
+
+  if (req.method === 'GET' && url.pathname === '/api/teacher/cbt/gradebook') {
+    const user = requireUser(req, res, 'teacher');
+    if (!user) return;
+    const classCode = cleanText(url.searchParams.get('classCode')).toUpperCase();
+    const subjectId = Number(url.searchParams.get('subjectId'));
+    if (!classCode || !subjectId || !teacherOwnsCbtContext(user.id, classCode, subjectId)) {
+      return sendJson(res, 403, { error: 'Choose a class and subject assigned to you' });
+    }
+    const schedules = all(
+      `SELECT ss.id AS scheduleSubjectId, ss.class_code AS classCode, ss.subject_id AS subjectId,
+              ss.exam_date AS examDate, ss.exam_time AS examTime, ss.mode, ss.status,
+              cs.id AS scheduleId, cs.title AS scheduleTitle, cs.session_label AS sessionLabel,
+              cs.term_label AS termLabel, cs.for_exam AS forExam,
+              COUNT(sc.id) AS scoreCount
+       FROM cbt_schedule_subjects ss
+       JOIN cbt_schedules cs ON cs.id = ss.schedule_id
+       LEFT JOIN cbt_scores sc ON sc.schedule_subject_id = ss.id
+       WHERE ss.class_code = ? AND ss.subject_id = ?
+       GROUP BY ss.id ORDER BY ss.exam_date DESC, ss.id DESC`,
+      classCode, subjectId
+    ).map(schedule => ({
+      ...schedule,
+      scores: all(
+        `SELECT cs.student_id AS studentId, st.name AS studentName, cs.score,
+                cs.total_marks AS totalMarks, cs.questions_presented AS questionsPresented,
+                cs.questions_attempted AS questionsAttempted
+         FROM cbt_scores cs JOIN students st ON st.id = cs.student_id
+         WHERE cs.schedule_subject_id = ? ORDER BY st.name`,
+        schedule.scheduleSubjectId
+      ),
+    }));
+    return sendJson(res, 200, { schedules });
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/teacher/cbt/scores/upload-to-gradebook') {
+    const user = requireUser(req, res, 'teacher');
+    if (!user) return;
+    const body = await readJson(req);
+    const scheduleSubjectId = Number(body.scheduleSubjectId);
+    const examType = cleanText(body.examType);
+    if (!scheduleSubjectId || !validateExamType(examType)) {
+      return sendJson(res, 400, { error: 'Scheduled CBT subject and exam type are required' });
+    }
+    const subjectRow = one(
+      'SELECT class_code AS classCode, subject_id AS subjectId FROM cbt_schedule_subjects WHERE id = ?',
+      scheduleSubjectId
+    );
+    if (!subjectRow || !teacherOwnsCbtContext(user.id, subjectRow.classCode, subjectRow.subjectId)) {
+      return sendJson(res, 403, { error: 'You are not assigned to this CBT class and subject' });
+    }
+    if (resultIsPublished(subjectRow.classCode, examType)) {
+      return sendJson(res, 409, { error: 'These results are published. Ask the admin to unpublish them before uploading CBT scores.' });
+    }
+    const assignment = one(
+      'SELECT id FROM teacher_assignments WHERE teacher_id = ? AND class_code = ? AND subject_id = ?',
+      user.id, subjectRow.classCode, subjectRow.subjectId
+    );
+    const division = one(
+      'SELECT max_mark AS maxMark FROM score_divisions WHERE class_code = ? AND exam_type = ? AND enabled = 1 ORDER BY sort_order LIMIT 1',
+      subjectRow.classCode, examType
+    );
+    const targetMax = division?.maxMark || 100;
+    const academic = activeAcademic();
+    if (!academic) return sendJson(res, 400, { error: 'No active academic session/term is set' });
+    const scores = all(
+      'SELECT student_id AS studentId, score, total_marks AS totalMarks FROM cbt_scores WHERE schedule_subject_id = ?',
+      scheduleSubjectId
+    );
+    if (!scores.length) return sendJson(res, 400, { error: 'No CBT scores recorded yet for this subject' });
+
+    db.exec('BEGIN');
+    try {
+      let batch = one(
+        'SELECT id FROM result_batches WHERE academic_id = ? AND assignment_id = ? AND exam_type = ?',
+        academic.id, assignment.id, examType
+      );
+      if (!batch) {
+        const inserted = run(
+          `INSERT INTO result_batches (academic_id, assignment_id, teacher_id, class_code, subject_id, exam_type, saved_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          academic.id, assignment.id, user.id, subjectRow.classCode, subjectRow.subjectId, examType, new Date().toISOString()
+        );
+        batch = { id: inserted.lastInsertRowid };
+      }
+      const upsert = db.prepare(`
+        INSERT INTO result_entries (batch_id, student_id, ca_score, exam_score, total_score)
+        VALUES (?, ?, 0, ?, ?)
+        ON CONFLICT(batch_id, student_id) DO UPDATE SET
+          exam_score = excluded.exam_score,
+          total_score = ca_score + excluded.exam_score
+      `);
+      scores.forEach(score => {
+        const rescaled = Math.round((score.score / score.totalMarks) * targetMax);
+        upsert.run(batch.id, score.studentId, rescaled, rescaled);
+      });
+      db.exec('COMMIT');
+      return sendJson(res, 200, { ok: true, uploaded: scores.length, batchId: batch.id });
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  if (req.method === 'GET' && url.pathname === '/api/teacher/cbt/questions') {
+    const user = requireUser(req, res, 'teacher');
+    if (!user) return;
+    const classCode = cleanText(url.searchParams.get('classCode')).toUpperCase();
+    const subjectId = Number(url.searchParams.get('subjectId'));
+    if (!classCode || !subjectId) return sendJson(res, 400, { error: 'Class and subject are required' });
+    if (!teacherOwnsCbtContext(user.id, classCode, subjectId)) {
+      return sendJson(res, 403, { error: 'You are not assigned to this class/subject' });
+    }
+    const filter = bankFilterSql(url.searchParams);
+    const rows = all(
+      `SELECT q.id, q.question_text AS questionText, q.marks, q.options, q.archived,
+              q.session_label AS sessionLabel, q.term_label AS termLabel, q.exam_type AS examType,
+              q.created_by AS createdBy, u.name AS createdByName, q.created_at AS createdAt
+       FROM cbt_questions q
+       LEFT JOIN users u ON u.id = q.created_by
+       WHERE q.class_code = ? AND q.subject_id = ? AND q.question_type = 'Multiple Choice Question'${filter.sql}
+       ORDER BY q.created_at DESC`,
+      classCode, subjectId, ...filter.args
+    ).map(r => ({
+      ...r,
+      options: (() => { try { return r.options ? JSON.parse(r.options) : []; } catch { return []; } })(),
+      isMine: r.createdBy === user.id,
+    }));
+    return sendJson(res, 200, { questions: rows });
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/teacher/cbt/questions') {
+    const user = requireUser(req, res, 'teacher');
+    if (!user) return;
+    const body = await readJson(req);
+    const classCode = cleanText(body.classCode).toUpperCase();
+    const subjectId = Number(body.subjectId);
+    const questionText = cleanText(body.questionText);
+    const marks = Number(body.marks) || 1;
+    const options = Array.isArray(body.options)
+      ? body.options.map(o => ({ text: cleanText(o.text), correct: !!o.correct })).filter(o => o.text)
+      : [];
+    if (!classCode || !subjectId || !questionText) {
+      return sendJson(res, 400, { error: 'Class, subject, and question text are required' });
+    }
+    if (!teacherOwnsCbtContext(user.id, classCode, subjectId)) {
+      return sendJson(res, 403, { error: 'You are not assigned to this class/subject' });
+    }
+    if (!options.length || options.length > 6) {
+      return sendJson(res, 400, { error: 'Add 1 to 6 answer options' });
+    }
+    if (!options.some(o => o.correct)) {
+      return sendJson(res, 400, { error: 'Mark one option as the correct answer' });
+    }
+    const { bank, error: bankError } = readQuestionBank(body);
+    if (bankError) return sendJson(res, 400, { error: bankError });
+    run(
+      `INSERT INTO cbt_questions (class_code, subject_id, question_type, question_text, marks, options, vetted, created_by, created_at, session_label, term_label, exam_type)
+       VALUES (?, ?, 'Multiple Choice Question', ?, ?, ?, 1, ?, ?, ?, ?, ?)`,
+      classCode, subjectId, questionText, marks, JSON.stringify(options), user.id, new Date().toISOString(),
+      bank.sessionLabel, bank.termLabel, bank.examType
+    );
+    return sendJson(res, 200, { ok: true });
+  }
+
+  // "Add Many Questions": save a whole pasted/uploaded paper at once. All or
+  // nothing — any invalid question rejects the batch with its number.
+  if (req.method === 'POST' && url.pathname === '/api/teacher/cbt/questions/bulk') {
+    const user = requireUser(req, res, 'teacher');
+    if (!user) return;
+    const body = await readJson(req);
+    const classCode = cleanText(body.classCode).toUpperCase();
+    const subjectId = Number(body.subjectId);
+    const questions = Array.isArray(body.questions) ? body.questions : [];
+    if (!classCode || !subjectId) return sendJson(res, 400, { error: 'Class and subject are required' });
+    if (!teacherOwnsCbtContext(user.id, classCode, subjectId)) {
+      return sendJson(res, 403, { error: 'You are not assigned to this class/subject' });
+    }
+    if (!questions.length) return sendJson(res, 400, { error: 'No questions to add' });
+    const { bank, error: bankError } = readQuestionBank(body);
+    if (bankError) return sendJson(res, 400, { error: bankError });
+    if (questions.length > 200) return sendJson(res, 400, { error: 'Add at most 200 questions at a time' });
+    const cleaned = [];
+    for (const [i, q] of questions.entries()) {
+      const questionText = cleanText(q.questionText);
+      const marks = Math.max(1, Math.min(100, Number(q.marks) || 1));
+      const options = Array.isArray(q.options)
+        ? q.options.map(o => ({ text: cleanText(o.text), correct: !!o.correct })).filter(o => o.text)
+        : [];
+      const problem = !questionText ? 'has no question text'
+        : options.length < 2 || options.length > 6 ? 'needs 2 to 6 answer options'
+        : options.filter(o => o.correct).length !== 1 ? 'needs exactly one correct answer'
+        : '';
+      if (problem) return sendJson(res, 400, { error: `Question ${i + 1} ${problem}` });
+      cleaned.push({ questionText, marks, options });
+    }
+    const now = new Date().toISOString();
+    db.exec('BEGIN');
+    try {
+      cleaned.forEach(q => run(
+        `INSERT INTO cbt_questions (class_code, subject_id, question_type, question_text, marks, options, vetted, created_by, created_at, session_label, term_label, exam_type)
+         VALUES (?, ?, 'Multiple Choice Question', ?, ?, ?, 1, ?, ?, ?, ?, ?)`,
+        classCode, subjectId, q.questionText, q.marks, JSON.stringify(q.options), user.id, now,
+        bank.sessionLabel, bank.termLabel, bank.examType
+      ));
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+    return sendJson(res, 200, { ok: true, added: cleaned.length });
+  }
+
+  // Pull questions into another bank of the same class and subject (copies; originals stay)
+  if (req.method === 'POST' && url.pathname === '/api/teacher/cbt/questions/copy') {
+    const user = requireUser(req, res, 'teacher');
+    if (!user) return;
+    const body = await readJson(req);
+    const ids = Array.isArray(body.ids) ? [...new Set(body.ids.map(Number).filter(Number.isFinite))] : [];
+    if (!ids.length) return sendJson(res, 400, { error: 'Select at least one question' });
+    const { bank, error: bankError } = readQuestionBank(body);
+    if (bankError) return sendJson(res, 400, { error: bankError });
+    const questions = all(`SELECT * FROM cbt_questions WHERE id IN (${ids.map(() => '?').join(',')}) ORDER BY id`, ...ids);
+    if (questions.some(q => !teacherOwnsCbtContext(user.id, q.class_code, q.subject_id))) {
+      return sendJson(res, 403, { error: 'You can only copy questions for your own classes and subjects' });
+    }
+    return sendJson(res, 200, { ok: true, ...copyQuestionsToBank(questions, bank, user.id) });
+  }
+
+  // Word (.docx) upload for "Add Many Questions": returns the document's text,
+  // one paragraph per line, for the teacher to review before saving.
+  if (req.method === 'POST' && url.pathname === '/api/teacher/cbt/extract-text') {
+    const user = requireUser(req, res, 'teacher');
+    if (!user) return;
+    const body = await readJson(req);
+    const match = cleanText(body.fileDataUrl).match(/^data:[^;]*;base64,(.+)$/);
+    if (!match) return sendJson(res, 400, { error: 'Upload a Word (.docx) file' });
+    let xml;
+    try {
+      xml = readZipEntries(Buffer.from(match[1], 'base64'), ['word/document.xml']).get('word/document.xml')?.toString('utf8');
+    } catch (err) {
+      return sendJson(res, 400, { error: 'Could not read this file — save it as a Word (.docx) document and try again' });
+    }
+    if (!xml) return sendJson(res, 400, { error: 'This does not look like a Word (.docx) document' });
+    const decode = s => s.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&');
+    // <w:p/> is an empty paragraph (a blank line) — keep it as one.
+    const lines = (xml.match(/<w:p\b[^>]*\/>|<w:p\b[^>]*>[\s\S]*?<\/w:p>/g) || []).map(p => decode(
+      p.replace(/<w:tab\/>/g, ' ').replace(/<w:br\/>/g, '\n').replace(/<w:t(?: [^>]*)?>([\s\S]*?)<\/w:t>/g, '\u0000$1\u0000')
+        .split('\u0000').filter((_, i) => i % 2 === 1).join('')
+    ));
+    return sendJson(res, 200, { text: lines.join('\n') });
+  }
+
+  const teacherCbtQuestionMatch = url.pathname.match(/^\/api\/teacher\/cbt\/questions\/(\d+)$/);
+  if (req.method === 'PUT' && teacherCbtQuestionMatch) {
+    const user = requireUser(req, res, 'teacher');
+    if (!user) return;
+    const id = Number(teacherCbtQuestionMatch[1]);
+    const existing = one('SELECT created_by AS createdBy, class_code AS classCode, subject_id AS subjectId FROM cbt_questions WHERE id = ?', id);
+    if (!existing) return sendJson(res, 404, { error: 'Question not found' });
+    if (!teacherOwnsCbtContext(user.id, existing.classCode, existing.subjectId)) return sendJson(res, 403, { error: 'You are no longer assigned to this class and subject' });
+    const body = await readJson(req);
+    const questionText = cleanText(body.questionText);
+    const marks = Number(body.marks) || 1;
+    const options = Array.isArray(body.options)
+      ? body.options.map(o => ({ text: cleanText(o.text), correct: !!o.correct })).filter(o => o.text)
+      : [];
+    if (!questionText) return sendJson(res, 400, { error: 'Question text is required' });
+    if (!options.length || options.length > 6) return sendJson(res, 400, { error: 'Add 1 to 6 answer options' });
+    if (!options.some(o => o.correct)) return sendJson(res, 400, { error: 'Mark one option as the correct answer' });
+    const { bank, error: bankError } = readQuestionBank(body);
+    if (bankError) return sendJson(res, 400, { error: bankError });
+    run(
+      'UPDATE cbt_questions SET question_text = ?, marks = ?, options = ?, session_label = ?, term_label = ?, exam_type = ? WHERE id = ?',
+      questionText, marks, JSON.stringify(options), bank.sessionLabel, bank.termLabel, bank.examType, id
+    );
+    return sendJson(res, 200, { ok: true });
+  }
+  if (req.method === 'DELETE' && teacherCbtQuestionMatch) {
+    const user = requireUser(req, res, 'teacher');
+    if (!user) return;
+    const id = Number(teacherCbtQuestionMatch[1]);
+    const existing = one('SELECT created_by AS createdBy, class_code AS classCode, subject_id AS subjectId FROM cbt_questions WHERE id = ?', id);
+    if (!existing) return sendJson(res, 404, { error: 'Question not found' });
+    if (!teacherOwnsCbtContext(user.id, existing.classCode, existing.subjectId)) return sendJson(res, 403, { error: 'You are no longer assigned to this class and subject' });
+    run('DELETE FROM cbt_questions WHERE id = ?', id);
+    return sendJson(res, 200, { ok: true });
+  }
+
   const reportMatch = url.pathname.match(/^\/api\/admin\/reports\/(\d+)\/pdf$/);
   if (req.method === 'GET' && reportMatch) {
     const user = requireUser(req, res, 'admin');
@@ -4473,10 +6279,34 @@ async function handleApi(req, res, url) {
     const data = fs.readFileSync(pdfPath);
     res.writeHead(200, {
       'Content-Type': 'application/pdf',
-      'Content-Disposition': `attachment; filename="${publication.student_id}-${publication.exam_type.replace(/[^a-z0-9]+/gi, '_')}.pdf"`,
+      'Content-Disposition': `${url.searchParams.get('inline') ? 'inline' : 'attachment'}; filename="${publication.student_id}-${publication.exam_type.replace(/[^a-z0-9]+/gi, '_')}.pdf"`,
       'Content-Length': data.length,
     });
     return res.end(data);
+  }
+
+  // Result sheet watermark: upload a picture, go back to the school logo, or none.
+  if (req.method === 'POST' && url.pathname === '/api/admin/watermark') {
+    const user = requireUser(req, res, 'admin');
+    if (!user) return;
+    const body = await readJson(req);
+    const action = cleanText(body.action);
+    if (action === 'upload') {
+      const dataUrl = cleanText(body.dataUrl);
+      if (!dataUrl) return sendJson(res, 400, { error: 'Choose a picture for the watermark' });
+      try {
+        setMeta('report_watermark_path', saveDataUrl(dataUrl, 'watermark'));
+      } catch (err) {
+        return sendJson(res, 400, { error: err.message });
+      }
+    } else if (action === 'default') {
+      setMeta('report_watermark_path', '');
+    } else if (action === 'none') {
+      setMeta('report_watermark_path', 'none');
+    } else {
+      return sendJson(res, 400, { error: 'Unknown watermark action' });
+    }
+    return sendJson(res, 200, { ok: true, setup: adminSetupPayload() });
   }
 
   if (req.method === 'POST' && url.pathname === '/api/admin/signatures') {
@@ -4484,8 +6314,18 @@ async function handleApi(req, res, url) {
     if (!user) return;
     const body = await readJson(req);
     const dataUrl = cleanText(body.dataUrl);
-    if (!dataUrl) return sendJson(res, 400, { error: 'Signature image is required' });
     const role = cleanText(body.role);
+    // Name-only change for the Head of School, or removing a signature
+    if (!dataUrl && role === 'head' && body.headName && !body.remove) {
+      setMeta('head_of_school_name', cleanText(body.headName));
+      return sendJson(res, 200, { ok: true, setup: adminSetupPayload() });
+    }
+    if (body.remove) {
+      if (role === 'head') setMeta('head_signature_path', '');
+      else run("UPDATE users SET signature_path = NULL WHERE id = ? AND role = 'teacher'", cleanText(body.teacherId).toUpperCase());
+      return sendJson(res, 200, { ok: true, setup: adminSetupPayload() });
+    }
+    if (!dataUrl) return sendJson(res, 400, { error: 'Signature image is required' });
     const stored = saveDataUrl(dataUrl, role === 'head' ? 'head-signature' : 'teacher-signature');
     if (role === 'head') {
       setMeta('head_signature_path', stored);
@@ -4497,6 +6337,34 @@ async function handleApi(req, res, url) {
       run('UPDATE users SET signature_path = ? WHERE id = ?', stored, teacherId);
     }
     return sendJson(res, 200, { ok: true, setup: adminSetupPayload() });
+  }
+
+  // Bulk pupil photos (Student Directory → Upload Photos, or clicking a
+  // pupil's circle). The browser shrinks each photo first; up to 10 a request.
+  if (req.method === 'POST' && url.pathname === '/api/admin/students/photos') {
+    const user = requireUser(req, res, 'admin');
+    if (!user) return;
+    const body = await readJson(req);
+    const photos = Array.isArray(body.photos) ? body.photos.slice(0, 10) : [];
+    if (!photos.length) return sendJson(res, 400, { error: 'No photos to upload' });
+    const saved = [];
+    const failed = [];
+    for (const p of photos) {
+      const studentId = cleanText(p.studentId).toUpperCase();
+      if (!one('SELECT id FROM students WHERE id = ?', studentId)) {
+        failed.push({ studentId, error: 'Pupil not found' });
+        continue;
+      }
+      try {
+        const photoPath = saveDataUrl(p.photoDataUrl, `student-${studentId}`);
+        if (!photoPath) throw new Error('No image');
+        run('UPDATE students SET photo_path = ? WHERE id = ?', photoPath, studentId);
+        saved.push({ studentId, photoPath });
+      } catch (err) {
+        failed.push({ studentId, error: err.message });
+      }
+    }
+    return sendJson(res, 200, { saved, failed });
   }
 
   const studentAssetsMatch = url.pathname.match(/^\/api\/admin\/students\/([^/]+)\/assets$/);
@@ -4545,10 +6413,13 @@ async function handleApi(req, res, url) {
       return sendJson(res, 400, { error: 'Student name and class are required' });
     }
     if (!['F', 'M'].includes(gender)) {
-      return sendJson(res, 400, { error: 'Student gender must be F or M' });
+      return sendJson(res, 400, { error: 'Choose the pupil\'s gender (Male or Female)' });
     }
     const cls = one('SELECT code FROM classes WHERE code = ?', classCode);
     if (!cls) return sendJson(res, 400, { error: 'Class does not exist' });
+    if (formTeacherId && !one("SELECT id FROM users WHERE id = ? AND role = 'teacher' AND teacher_type = 'class_teacher'", formTeacherId)) {
+      return sendJson(res, 400, { error: 'A class form teacher must have the Class Teacher role' });
+    }
 
     const classArmId = body.classArmId ? Number(body.classArmId) : null;
     if (classArmId) {
@@ -4607,6 +6478,10 @@ async function handleApi(req, res, url) {
       run('DELETE FROM result_entries WHERE student_id = ?', studentId);
       run('DELETE FROM report_publications WHERE student_id = ?', studentId);
       run('DELETE FROM student_skill_ratings WHERE student_id = ?', studentId);
+      run("DELETE FROM attendance_records WHERE person_type = 'student' AND person_id = ?", studentId);
+      run('DELETE FROM cbt_scores WHERE student_id = ?', studentId);
+      // the admission application stays on file; it just no longer points at a student
+      run('UPDATE admission_applications SET converted_student_id = NULL WHERE converted_student_id = ?', studentId);
       run('DELETE FROM sessions WHERE user_id = ?', studentId);
       run('DELETE FROM students WHERE id = ?', studentId);
       run("DELETE FROM users WHERE id = ? AND role = 'student'", studentId);
@@ -4700,190 +6575,6 @@ async function handleApi(req, res, url) {
     });
   }
 
-  // ── STUDENT BULK IMPORT (.xlsx) ──────────────────────────────────────
-  if (req.method === 'POST' && url.pathname === '/api/admin/students/import/preview') {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const body = await readJson(req);
-    const match = cleanText(body.fileDataUrl).match(/^data:[^;]+;base64,(.+)$/);
-    if (!match) return sendJson(res, 400, { error: 'Upload an .xlsx file' });
-
-    let headers, rows;
-    try {
-      const buffer = Buffer.from(match[1], 'base64');
-      ({ headers, rows } = parseXlsxFirstSheet(buffer));
-    } catch (err) {
-      return sendJson(res, 400, { error: `Could not read this file: ${err.message}` });
-    }
-    if (!headers.length) return sendJson(res, 400, { error: 'No header row found in this spreadsheet' });
-
-    const col = name => headers.indexOf(name);
-    const idxSurname = col('Surname');
-    const idxFirst = col('First Name');
-    const idxOther = col('Other Names');
-    const idxGender = col('Gender');
-    const idxParentEmail = col('Parent 1 Email');
-    const idxEnrollment = col('Enrollment Status');
-    const idxClassArmCombined = col('Class & Class Arm');
-    const idxClassOnly = col('Class');
-    const idxArmOnly = col('Class Arm');
-
-    const classes = all('SELECT code, label FROM classes ORDER BY label');
-    const arms = all('SELECT id, class_code AS classCode, name FROM class_arms');
-    // Collapses spacing/punctuation differences so "K.G", "PRE- SCHOOL 1" and
-    // "Pre-School 1" all normalize the same way before comparison.
-    const squash = s => cleanText(s).toUpperCase().replace(/[.\-\s]+/g, '');
-    const classAliases = {
-      KG: 'KG', KINDERGARTEN: 'KG',
-      RECEPT: 'RC', RECEPTION: 'RC',
-      PRESCHOOL1: 'PS1', PRESCHOOL2: 'PS2',
-      CRECHE: 'CR',
-    };
-    const findClass = (rawClassText, armText) => {
-      let t = cleanText(rawClassText);
-      // A combined "Class & Class Arm" field often bakes the arm name into
-      // the class text itself (e.g. "K.G DOVE" for class "K.G", arm "Dove")
-      // — strip a trailing arm name before matching the class.
-      if (armText && t.toUpperCase().endsWith(armText.toUpperCase())) {
-        t = t.slice(0, t.length - armText.length).trim();
-      }
-      const key = squash(t);
-      if (!key) return null;
-      const byLabelOrCode = classes.find(c => squash(c.label) === key || squash(c.code) === key);
-      if (byLabelOrCode) return byLabelOrCode;
-      const aliasCode = classAliases[key];
-      return aliasCode ? classes.find(c => c.code === aliasCode) || null : null;
-    };
-    const normalizeGender = raw => {
-      const g = cleanText(raw).toUpperCase();
-      if (g === 'M' || g === 'F') return g;
-      if (g.startsWith('MALE')) return 'M';
-      if (g.startsWith('FEMALE')) return 'F';
-      return '';
-    };
-
-    const preview = rows.map((row, i) => {
-      const surname = idxSurname >= 0 ? cleanText(row[idxSurname]) : '';
-      const firstName = idxFirst >= 0 ? cleanText(row[idxFirst]) : '';
-      const otherNames = idxOther >= 0 ? cleanText(row[idxOther]) : '';
-      const gender = idxGender >= 0 ? normalizeGender(row[idxGender]) : '';
-      const parentEmail = idxParentEmail >= 0 ? cleanText(row[idxParentEmail]).toLowerCase() : '';
-      const enrollmentStatus = idxEnrollment >= 0 ? cleanText(row[idxEnrollment]) : '';
-
-      let rawClass = '';
-      let rawArm = idxArmOnly >= 0 ? cleanText(row[idxArmOnly]) : '';
-      const combined = idxClassArmCombined >= 0 ? cleanText(row[idxClassArmCombined]) : '';
-      if (combined.includes(' - ')) {
-        const parts = combined.split(' - ');
-        const armFromCombined = parts.pop().trim();
-        rawClass = parts.join(' - ').trim();
-        if (!rawArm) rawArm = armFromCombined;
-      } else {
-        rawClass = idxClassOnly >= 0 ? cleanText(row[idxClassOnly]) : '';
-      }
-
-      const matchedClass = findClass(rawClass, rawArm);
-      const classArms = matchedClass ? arms.filter(a => a.classCode === matchedClass.code) : [];
-      const armExists = !!classArms.find(a => a.name.toLowerCase() === rawArm.toLowerCase());
-      const armRequired = classArms.length > 0;
-
-      return {
-        rowNumber: i + 1,
-        firstName, surname, otherNames, gender, parentEmail, enrollmentStatus,
-        rawClass,
-        classCode: matchedClass ? matchedClass.code : '',
-        classLabel: matchedClass ? matchedClass.label : '',
-        armName: rawArm,
-        armWillCreate: !!(matchedClass && rawArm && !armExists),
-        ready: !!(firstName && surname && matchedClass && (rawArm || !armRequired)),
-      };
-    });
-
-    return sendJson(res, 200, {
-      totalRows: rows.length,
-      preview,
-      classes: classes.map(c => ({
-        code: c.code,
-        label: c.label,
-        arms: arms.filter(a => a.classCode === c.code).map(a => a.name),
-      })),
-    });
-  }
-
-  if (req.method === 'POST' && url.pathname === '/api/admin/students/import/commit') {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const body = await readJson(req);
-    const rows = Array.isArray(body.rows) ? body.rows : [];
-    if (!rows.length) return sendJson(res, 400, { error: 'No rows to import' });
-
-    const nextId = makeStudentIdGenerator();
-    const created = [];
-    const failed = [];
-
-    db.exec('BEGIN');
-    try {
-      for (const row of rows) {
-        const firstName = cleanText(row.firstName);
-        const surname = cleanText(row.surname);
-        const otherNames = cleanText(row.otherNames);
-        const classCode = cleanText(row.classCode).toUpperCase();
-        const armName = cleanText(row.armName);
-        const genderRaw = cleanText(row.gender).toUpperCase();
-        const gender = ['F', 'M'].includes(genderRaw) ? genderRaw : 'F';
-        const parentEmail = cleanText(row.parentEmail).toLowerCase();
-
-        if (!firstName || !surname || !classCode) {
-          failed.push({ rowNumber: row.rowNumber, error: 'Missing first name, surname, or class' });
-          continue;
-        }
-        const cls = one('SELECT code FROM classes WHERE code = ?', classCode);
-        if (!cls) {
-          failed.push({ rowNumber: row.rowNumber, error: `Unknown class: ${classCode}` });
-          continue;
-        }
-        if (!armName && classHasArms(classCode)) {
-          failed.push({ rowNumber: row.rowNumber, error: 'Class arm is required for this class' });
-          continue;
-        }
-
-        let armId = null;
-        if (armName) {
-          let arm = one('SELECT id FROM class_arms WHERE class_code = ? AND name = ? COLLATE NOCASE', classCode, armName);
-          if (!arm) {
-            const inserted = run('INSERT INTO class_arms (class_code, name) VALUES (?, ?)', classCode, armName);
-            arm = { id: Number(inserted.lastInsertRowid) };
-          }
-          armId = arm.id;
-        }
-
-        const name = [firstName, otherNames, surname].filter(Boolean).join(' ');
-        const initials = initialsFromName(name);
-        const id = nextId();
-
-        try {
-          run(
-            `INSERT INTO users (id, role, password, name, first_name, initials, grade) VALUES (?, 'student', ?, ?, ?, ?, ?)`,
-            id, hashPassword(DEFAULT_STUDENT_PASSWORD), name, firstName, initials, `Class ${classCode}`
-          );
-          run(
-            'INSERT INTO students (id, name, initials, gender, avg, att, class_code, parent_email, class_arm_id, enrolled_at) VALUES (?, ?, ?, ?, 0, 100, ?, ?, ?, ?)',
-            id, name, initials, gender, classCode, parentEmail || null, armId, new Date().toISOString()
-          );
-          created.push({ rowNumber: row.rowNumber, id, name });
-        } catch (err) {
-          failed.push({ rowNumber: row.rowNumber, error: err.message });
-        }
-      }
-      db.exec('COMMIT');
-    } catch (err) {
-      db.exec('ROLLBACK');
-      throw err;
-    }
-
-    return sendJson(res, 200, { ok: true, created, failed, setup: adminSetupPayload() });
-  }
-
   // ── STUDENT TAGS ─────────────────────────────────────────────────────
   if (req.method === 'GET' && url.pathname === '/api/admin/student-tags') {
     const user = requireUser(req, res, 'admin');
@@ -4973,7 +6664,10 @@ async function handleApi(req, res, url) {
     const status = cleanText(url.searchParams.get('status')) || 'active';
     if (!classCode) return sendJson(res, 400, { error: 'Class is required' });
     const rows = all(
-      'SELECT id, name, initials, class_code AS classCode, status FROM students WHERE class_code = ? AND status = ? ORDER BY name',
+      `SELECT st.id, st.name, st.initials, st.class_code AS classCode, st.status, st.photo_path AS photoPath,
+              st.class_arm_id AS classArmId, ca.name AS classArmName
+       FROM students st LEFT JOIN class_arms ca ON ca.id = st.class_arm_id
+       WHERE st.class_code = ? AND st.status = ? ORDER BY st.name`,
       classCode, status
     );
     return sendJson(res, 200, { students: rows });
@@ -5005,9 +6699,19 @@ async function handleApi(req, res, url) {
     if (!one('SELECT code FROM classes WHERE code = ?', toClassCode)) {
       return sendJson(res, 400, { error: 'Destination class does not exist' });
     }
+    // The arm must belong to the new class (keeping the old arm would point at
+    // the previous class's arm). Required when the new class has arms.
+    const toArmId = Number(body.toArmId) || null;
+    if (toArmId && !one('SELECT id FROM class_arms WHERE id = ? AND class_code = ?', toArmId, toClassCode)) {
+      return sendJson(res, 400, { error: 'That class arm does not belong to the destination class' });
+    }
+    if (!toArmId && classHasArms(toClassCode)) {
+      return sendJson(res, 400, { error: 'Choose the class arm in the new class' });
+    }
     const placeholders = studentIds.map(() => '?').join(',');
-    run(`UPDATE students SET class_code = ? WHERE id IN (${placeholders}) AND status = 'active'`, toClassCode, ...studentIds);
+    run(`UPDATE students SET class_code = ?, class_arm_id = ? WHERE id IN (${placeholders}) AND status = 'active'`, toClassCode, toArmId, ...studentIds);
     run(`UPDATE users SET grade = ? WHERE id IN (${placeholders}) AND role = 'student'`, `Class ${toClassCode}`, ...studentIds);
+    studentIds.forEach(id => studentsMod.recordHistory(id));
     return sendJson(res, 200, { ok: true, moved: studentIds.length });
   }
 
@@ -5021,6 +6725,7 @@ async function handleApi(req, res, url) {
     const placeholders = studentIds.map(() => '?').join(',');
     run(`UPDATE students SET status = ? WHERE id IN (${placeholders})`, status, ...studentIds);
     run(`UPDATE users SET active = 0 WHERE id IN (${placeholders}) AND role = 'student'`, ...studentIds);
+    studentIds.forEach(id => studentsMod.recordHistory(id, status));
     return sendJson(res, 200, { ok: true, updated: studentIds.length });
   }
 
@@ -5035,8 +6740,10 @@ async function handleApi(req, res, url) {
       return sendJson(res, 400, { error: 'Class does not exist' });
     }
     const placeholders = studentIds.map(() => '?').join(',');
-    run(`UPDATE students SET status = 'active', class_code = ? WHERE id IN (${placeholders})`, classCode, ...studentIds);
+    // arm from the old class no longer applies — set it again on the pupil's record
+    run(`UPDATE students SET status = 'active', class_code = ?, class_arm_id = NULL WHERE id IN (${placeholders})`, classCode, ...studentIds);
     run(`UPDATE users SET active = 1, grade = ? WHERE id IN (${placeholders}) AND role = 'student'`, `Class ${classCode}`, ...studentIds);
+    studentIds.forEach(id => studentsMod.recordHistory(id));
     return sendJson(res, 200, { ok: true, reinstated: studentIds.length });
   }
 
@@ -5055,25 +6762,6 @@ async function handleApi(req, res, url) {
       LEFT JOIN classes c ON c.code = st.class_code
       ${clauses.length ? 'WHERE ' + clauses.join(' AND ') : ''}
       ORDER BY st.enrolled_at IS NULL, st.enrolled_at DESC
-    `, ...params);
-    return sendJson(res, 200, { students: rows });
-  }
-
-  if (req.method === 'GET' && url.pathname === '/api/admin/students/registry') {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const classCode = cleanText(url.searchParams.get('classCode')).toUpperCase();
-    const status = cleanText(url.searchParams.get('status')) || 'active';
-    const clauses = ['st.status = ?'];
-    const params = [status];
-    if (classCode) { clauses.push('st.class_code = ?'); params.push(classCode); }
-    const rows = all(`
-      SELECT st.id AS regNo, st.name, st.gender, st.class_code AS classCode, c.label AS classLabel,
-             st.parent_email AS parentEmail, st.status, st.enrolled_at AS enrolledAt
-      FROM students st
-      LEFT JOIN classes c ON c.code = st.class_code
-      WHERE ${clauses.join(' AND ')}
-      ORDER BY c.code, st.name
     `, ...params);
     return sendJson(res, 200, { students: rows });
   }
@@ -5442,41 +7130,6 @@ async function handleApi(req, res, url) {
     return sendJson(res, 200, { ok: true, comment, updatedAt: formatSavedAt(updatedAt) });
   }
 
-  // ── FINANCE CATEGORIES (Expense Heads / Income Heads) ──────────────────
-  if (req.method === 'GET' && url.pathname === '/api/admin/finance/categories') {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const type = cleanText(url.searchParams.get('type'));
-    if (!['expense', 'income'].includes(type)) return sendJson(res, 400, { error: 'Type must be expense or income' });
-    const categories = all('SELECT id, name FROM finance_categories WHERE type = ? ORDER BY name', type);
-    return sendJson(res, 200, { categories });
-  }
-
-  if (req.method === 'POST' && url.pathname === '/api/admin/finance/categories') {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const body = await readJson(req);
-    const type = cleanText(body.type);
-    const name = cleanText(body.name);
-    if (!['expense', 'income'].includes(type)) return sendJson(res, 400, { error: 'Type must be expense or income' });
-    if (!name) return sendJson(res, 400, { error: 'Name is required' });
-    try {
-      const inserted = run('INSERT INTO finance_categories (type, name, created_at) VALUES (?, ?, ?)', type, name, new Date().toISOString());
-      return sendJson(res, 201, { ok: true, id: inserted.lastInsertRowid });
-    } catch (err) {
-      if (String(err.message).includes('UNIQUE')) return sendJson(res, 409, { error: 'This category already exists' });
-      throw err;
-    }
-  }
-
-  const financeCategoryMatch = url.pathname.match(/^\/api\/admin\/finance\/categories\/(\d+)$/);
-  if (req.method === 'DELETE' && financeCategoryMatch) {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    run('DELETE FROM finance_categories WHERE id = ?', Number(financeCategoryMatch[1]));
-    return sendJson(res, 200, { ok: true });
-  }
-
   // ── SKILL LABELS (Affective / Psychomotor display name + description) ──
   if (req.method === 'GET' && url.pathname === '/api/admin/skill-labels') {
     const user = requireUser(req, res, 'admin');
@@ -5627,16 +7280,18 @@ async function handleApi(req, res, url) {
     const classCode = cleanText(url.searchParams.get('classCode')).toUpperCase();
     const subjectId = Number(url.searchParams.get('subjectId'));
     if (!classCode || !subjectId) return sendJson(res, 400, { error: 'Class and subject are required' });
+    const filter = bankFilterSql(url.searchParams);
     const rows = all(`
       SELECT q.id, q.question_text AS questionText, q.question_type AS questionType, q.marks,
              q.options, q.helper_hint AS helperHint, q.tags, q.answer_explanation AS answerExplanation,
              q.vetted, q.taken_before AS takenBefore, q.archived,
+             q.session_label AS sessionLabel, q.term_label AS termLabel, q.exam_type AS examType,
              q.created_at AS createdAt, u.name AS addedBy
       FROM cbt_questions q
       LEFT JOIN users u ON u.id = q.created_by
-      WHERE q.class_code = ? AND q.subject_id = ?
+      WHERE q.class_code = ? AND q.subject_id = ?${filter.sql}
       ORDER BY q.created_at DESC
-    `, classCode, subjectId);
+    `, classCode, subjectId, ...filter.args);
     const questions = rows.map(r => {
       let options = [];
       try { options = r.options ? JSON.parse(r.options) : []; } catch { options = []; }
@@ -5680,13 +7335,15 @@ async function handleApi(req, res, url) {
     if (!one('SELECT id FROM subjects WHERE id = ?', subjectId)) {
       return sendJson(res, 400, { error: 'Subject does not exist' });
     }
+    const { bank, error: bankError } = readQuestionBank(body);
+    if (bankError) return sendJson(res, 400, { error: bankError });
     run(
-      `INSERT INTO cbt_questions (class_code, subject_id, question_type, question_text, marks, options, helper_hint, tags, answer_explanation, created_by, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO cbt_questions (class_code, subject_id, question_type, question_text, marks, options, helper_hint, tags, answer_explanation, vetted, created_by, created_at, session_label, term_label, exam_type)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)`,
       classCode, subjectId, questionType, questionText, marks,
       options.length ? JSON.stringify(options) : null,
       helperHint || null, tags || null, answerExplanation || null,
-      user.id, new Date().toISOString()
+      user.id, new Date().toISOString(), bank.sessionLabel, bank.termLabel, bank.examType
     );
     return sendJson(res, 200, { ok: true });
   }
@@ -5714,11 +7371,15 @@ async function handleApi(req, res, url) {
     if (questionType === 'Multiple Choice Question' && (!options.length || !options.some(o => o.correct))) {
       return sendJson(res, 400, { error: 'Multiple choice questions need options with a correct answer marked' });
     }
+    const { bank, error: bankError } = readQuestionBank(body);
+    if (bankError) return sendJson(res, 400, { error: bankError });
     run(
-      `UPDATE cbt_questions SET question_type = ?, question_text = ?, marks = ?, options = ?, helper_hint = ?, tags = ?, answer_explanation = ?
+      `UPDATE cbt_questions SET question_type = ?, question_text = ?, marks = ?, options = ?, helper_hint = ?, tags = ?, answer_explanation = ?,
+         session_label = ?, term_label = ?, exam_type = ?
        WHERE id = ?`,
       questionType, questionText, marks, options.length ? JSON.stringify(options) : null,
-      helperHint || null, tags || null, answerExplanation || null, id
+      helperHint || null, tags || null, answerExplanation || null,
+      bank.sessionLabel, bank.termLabel, bank.examType, id
     );
     return sendJson(res, 200, { ok: true });
   }
@@ -5738,6 +7399,26 @@ async function handleApi(req, res, url) {
     if (!existing) return sendJson(res, 404, { error: 'Question not found' });
     run('UPDATE cbt_questions SET vetted = ? WHERE id = ?', existing.vetted ? 0 : 1, id);
     return sendJson(res, 200, { ok: true });
+  }
+
+  // The sessions, terms and exams a question bank can be for (admins and teachers)
+  if (req.method === 'GET' && url.pathname === '/api/cbt/question-banks') {
+    const user = requireUser(req, res);
+    if (!user) return;
+    if (!['admin', 'teacher'].includes(user.role)) return sendJson(res, 403, { error: 'Not allowed' });
+    return sendJson(res, 200, { terms: questionBankTerms(), examTypes: EXAM_TYPES, current: activeAcademic() || null });
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/admin/cbt/questions/copy') {
+    const user = requireUser(req, res, 'admin');
+    if (!user) return;
+    const body = await readJson(req);
+    const ids = Array.isArray(body.ids) ? [...new Set(body.ids.map(Number).filter(Number.isFinite))] : [];
+    if (!ids.length) return sendJson(res, 400, { error: 'Select at least one question' });
+    const { bank, error: bankError } = readQuestionBank(body);
+    if (bankError) return sendJson(res, 400, { error: bankError });
+    const questions = all(`SELECT * FROM cbt_questions WHERE id IN (${ids.map(() => '?').join(',')}) ORDER BY id`, ...ids);
+    return sendJson(res, 200, { ok: true, ...copyQuestionsToBank(questions, bank, user.id) });
   }
 
   if (req.method === 'POST' && url.pathname === '/api/admin/cbt/questions/bulk') {
@@ -5930,7 +7611,7 @@ async function handleApi(req, res, url) {
              sc.title AS scheduleTitle, sc.session_label AS sessionLabel, sc.term_label AS termLabel,
              (SELECT COUNT(*) FROM cbt_scores WHERE schedule_subject_id = ss.id) AS submissionCount,
              (SELECT COUNT(*) FROM students st WHERE st.class_code = ss.class_code) AS candidateCount,
-             (SELECT COUNT(*) FROM cbt_questions q WHERE q.class_code = ss.class_code AND q.subject_id = ss.subject_id AND q.archived = 0) AS questionCount
+             (SELECT COUNT(*) FROM cbt_questions q WHERE ${paperBankSql()} AND q.archived = 0) AS questionCount
       FROM cbt_schedule_subjects ss
       JOIN cbt_schedules sc ON sc.id = ss.schedule_id
       JOIN classes c ON c.code = ss.class_code
@@ -5981,17 +7662,28 @@ async function handleApi(req, res, url) {
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       );
       const now = new Date().toISOString();
+      // a subject already on this schedule for this class (and arm) isn't added a second time
+      const already = db.prepare('SELECT id FROM cbt_schedule_subjects WHERE schedule_id = ? AND class_code = ? AND class_arm_id IS ? AND subject_id = ?');
+      const skipped = [];
+      let added = 0;
       armTargets.forEach(armId => {
         subjectIds.forEach(subjectId => {
+          if (already.get(scheduleId, classCode, armId, subjectId)) {
+            skipped.push(one('SELECT name FROM subjects WHERE id = ?', subjectId)?.name || `Subject ${subjectId}`);
+            return;
+          }
           insert.run(scheduleId, classCode, armId, subjectId, durationMinutes, examDate, examTime, supervisorId, mode, venue, visibleToStudents, user.id, now);
+          added++;
         });
       });
       db.exec('COMMIT');
+      const skippedNames = [...new Set(skipped)];
+      return sendJson(res, 200, { ok: true, added, skipped: skippedNames,
+        note: skippedNames.length ? `Already on this schedule for this class, so not added again: ${skippedNames.join(', ')}.` : '' });
     } catch (err) {
       db.exec('ROLLBACK');
       throw err;
     }
-    return sendJson(res, 200, { ok: true });
   }
 
   const cbtScheduleSubjectByIdMatch = url.pathname.match(/^\/api\/admin\/cbt\/schedule-subjects\/(\d+)$/);
@@ -6042,7 +7734,11 @@ async function handleApi(req, res, url) {
       return sendJson(res, 404, { error: 'Exam entry not found' });
     }
     run('UPDATE cbt_schedule_subjects SET status = ? WHERE id = ?', status, id);
-    return sendJson(res, 200, { ok: true });
+    // opened online while online exams are switched off: it saves, but say pupils can't write it here
+    const warning = status === 'live' && !cbtOnlineAllowed()
+      ? 'Online exams are switched off, so pupils can\'t write this on the portal. Open it on the exam server, or switch online exams on (E-Class › CBT › Offline CBT (LAN)).'
+      : '';
+    return sendJson(res, 200, { ok: true, warning });
   }
 
   // ── E-CLASS: CBT SCORES ─────────────────────────────────────────────
@@ -6070,6 +7766,37 @@ async function handleApi(req, res, url) {
     return sendJson(res, 200, { options: rows });
   }
 
+  // Read-only grid (students x subjects) of actual CBT submissions for a
+  // class within one CBT schedule — auto-filled, nothing typed in here.
+  if (req.method === 'GET' && url.pathname === '/api/admin/cbt/gradebook') {
+    const user = requireUser(req, res, 'admin');
+    if (!user) return;
+    const classCode = cleanText(url.searchParams.get('classCode')).toUpperCase();
+    const scheduleId = Number(url.searchParams.get('scheduleId'));
+    if (!classCode || !scheduleId) return sendJson(res, 400, { error: 'Class and CBT schedule are required' });
+    const subjectRows = all(
+      `SELECT DISTINCT css.id AS scheduleSubjectId, css.subject_id AS subjectId, s.name AS subjectName, css.status
+       FROM cbt_schedule_subjects css
+       JOIN subjects s ON s.id = css.subject_id
+       WHERE css.schedule_id = ? AND css.class_code = ?
+       ORDER BY s.name`,
+      scheduleId, classCode
+    );
+    const students = all('SELECT id, name FROM students WHERE class_code = ? ORDER BY name', classCode);
+    const scoreMatrix = {};
+    for (const sub of subjectRows) {
+      const rows = all(
+        'SELECT student_id AS studentId, score, total_marks AS totalMarks FROM cbt_scores WHERE schedule_subject_id = ?',
+        sub.scheduleSubjectId
+      );
+      rows.forEach(r => {
+        if (!scoreMatrix[r.studentId]) scoreMatrix[r.studentId] = {};
+        scoreMatrix[r.studentId][sub.subjectId] = { score: r.score, totalMarks: r.totalMarks };
+      });
+    }
+    return sendJson(res, 200, { subjects: subjectRows, students, scoreMatrix });
+  }
+
   if (req.method === 'GET' && url.pathname === '/api/admin/cbt/scores') {
     const user = requireUser(req, res, 'admin');
     if (!user) return;
@@ -6081,13 +7808,32 @@ async function handleApi(req, res, url) {
       SELECT st.id AS studentId, st.name, st.initials,
              sc.id AS scoreId, sc.score, sc.total_marks AS totalMarks,
              sc.questions_presented AS questionsPresented, sc.questions_attempted AS questionsAttempted,
-             sc.recorded_at AS recordedAt
+             sc.recorded_at AS recordedAt,
+             at.submitted_at AS submittedAt
       FROM students st
       LEFT JOIN cbt_scores sc ON sc.student_id = st.id AND sc.schedule_subject_id = ?
+      LEFT JOIN cbt_attempts at ON at.student_id = st.id AND at.schedule_subject_id = ?
       WHERE st.class_code = ?
       ORDER BY st.name
-    `, scheduleSubjectId, subjectRow.classCode);
+    `, scheduleSubjectId, scheduleSubjectId, subjectRow.classCode);
     return sendJson(res, 200, { scores: rows });
+  }
+
+  // Admin override: a student's exam is normally locked forever after they
+  // submit (one attempt per student per exam). This clears just that one
+  // student's attempt for just this one exam so they can sit it again — for
+  // a specific documented reason (tech issue, illness, etc.), not a general
+  // retake policy.
+  const cbtRetakeMatch = url.pathname.match(/^\/api\/admin\/cbt\/schedule-subjects\/(\d+)\/students\/([^/]+)\/retake$/);
+  if (req.method === 'POST' && cbtRetakeMatch) {
+    const user = requireUser(req, res, 'admin');
+    if (!user) return;
+    const scheduleSubjectId = Number(cbtRetakeMatch[1]);
+    const studentId = decodeURIComponent(cbtRetakeMatch[2]).toUpperCase();
+    const attempt = one('SELECT id FROM cbt_attempts WHERE schedule_subject_id = ? AND student_id = ?', scheduleSubjectId, studentId);
+    if (!attempt) return sendJson(res, 404, { error: 'This student has no attempt on this exam to reset' });
+    run('DELETE FROM cbt_attempts WHERE id = ?', attempt.id);
+    return sendJson(res, 200, { ok: true });
   }
 
   if (req.method === 'POST' && url.pathname === '/api/admin/cbt/scores') {
@@ -6211,92 +7957,487 @@ async function handleApi(req, res, url) {
     const user = requireUser(req, res, 'admin');
     if (!user) return;
     const staffId = decodeURIComponent(staffUpdateMatch[1]).trim().toUpperCase();
-    const existing = one('SELECT id, role FROM users WHERE id = ? AND role IN (?, ?)', staffId, 'teacher', 'admin');
-    if (!existing) return sendJson(res, 404, { error: 'Staff account not found' });
-    const body = await readJson(req);
-    const name = cleanText(body.name);
-    const password = cleanText(body.password);
-    const role = cleanText(body.role);
-    const teacherType = cleanText(body.teacherType);
-    const initials = cleanText(body.initials).toUpperCase() || initialsFromName(name);
-    const firstName = cleanText(body.firstName) || firstNameFromName(name);
-
-    if (!name || !role) {
-      return sendJson(res, 400, { error: 'Staff name and role are required' });
-    }
-    if (!['teacher', 'admin'].includes(role)) {
-      return sendJson(res, 400, { error: 'Staff role must be teacher or admin' });
+    const existing = one("SELECT id, role, teacher_type AS teacherType, photo_path AS photoPath, COALESCE(password_unset, 0) AS noPassword FROM users WHERE id = ? AND role IN ('teacher', 'admin', 'staff')", staffId);
+    if (!existing) return sendJson(res, 404, { error: 'Staff member not found' });
+    const form = readStaffForm(await readJson(req));
+    if (form.error) return sendJson(res, 400, { error: form.error });
+    const { role, teacherType, name, firstName, initials, profile } = form;
+    let newStaffId = form.id || staffId;
+    // non-teaching staff (e.g. an Accountant / Bursary Officer) are staff, not admins or teachers: STF- ID
+    if (isNonTeachingStaff(role, form.staffType) && NOT_STAFF_ID.test(newStaffId)) newStaffId = nextStaffUserId('staff');
+    // only a new ID is checked, so older records with other IDs can still be saved
+    if (newStaffId !== staffId && !/^[A-Z0-9][A-Z0-9-]{1,29}$/.test(newStaffId)) return sendJson(res, 400, { error: 'Staff ID may only use letters, numbers and dashes' });
+    if (newStaffId !== staffId && one('SELECT id FROM users WHERE id = ?', newStaffId)) {
+      return sendJson(res, 409, { error: 'That staff ID is already in use' });
     }
     if (staffId === user.id && role !== 'admin') {
       return sendJson(res, 400, { error: 'You cannot remove admin access from your own account' });
     }
-    if (role === 'teacher' && !['class_teacher', 'subject_teacher'].includes(teacherType)) {
-      return sendJson(res, 400, { error: 'Teacher type is required for teacher staff' });
+    // an Accountant / Bursary account is limited to Finance, so it can't be the owner's or your own
+    if (form.staffType === 'accountant' && (staffId === user.id || staffId === ownerAdminId())) {
+      return sendJson(res, 400, { error: staffId === user.id ? 'You cannot change your own account to Accountant / Bursary Officer' : 'The school owner account cannot be an Accountant / Bursary Officer' });
+    }
+    if (staffId !== user.id) {
+      const guard = adminGuard(user, staffId);
+      if (guard) return sendJson(res, 403, { error: guard });
+    }
+    if (role === 'admin' && form.staffType !== 'accountant' && existing.role !== 'admin' && adminLevel(user) === 'admin') {
+      return sendJson(res, 403, { error: 'Only a super admin can make someone an administrator' });
+    }
+    const wasOwner = staffId === ownerAdminId();
+    // Moving a records-only staff member to a sign-in type needs a password.
+    let password = form.password;
+    let generatedPassword = null;
+    if (role === 'staff') password = '';
+    else if (form.autoPassword) password = generatedPassword = String(crypto.randomInt(100000, 1000000));
+    else if ((existing.role === 'staff' || existing.noPassword) && !password) {
+      return sendJson(res, 400, { error: 'Enter a password or tick Auto Generate Password so they can sign in' });
     }
     const assignmentCount = one('SELECT COUNT(*) AS count FROM teacher_assignments WHERE teacher_id = ?', staffId).count;
-    if (existing.role === 'teacher' && role === 'admin' && assignmentCount > 0) {
-      return sendJson(res, 400, { error: 'Remove this teacher from result assignments before changing them to an admin' });
+    if (existing.role === 'teacher' && role !== 'teacher' && assignmentCount > 0) {
+      return sendJson(res, 400, { error: 'Remove this teacher from result assignments before changing their staff type' });
+    }
+    if (existing.role === 'teacher' && role === 'teacher' && existing.teacherType !== teacherType) {
+      const classArmCount = one('SELECT COUNT(*) AS count FROM class_arms WHERE form_teacher_id = ?', staffId).count;
+      const classSubjectCount = one(
+        `SELECT COUNT(*) AS count FROM class_subjects
+         WHERE teacher_in_charge_id = ? OR (',' || COALESCE(assisting_teacher_ids, '') || ',') LIKE ?`,
+        staffId,
+        `%,${staffId},%`
+      ).count;
+      if (assignmentCount || classArmCount || classSubjectCount) {
+        return sendJson(res, 400, { error: 'Remove this teacher’s class or subject assignments before changing their role' });
+      }
+    }
+    let photoPath = existing.photoPath;
+    try {
+      if (form.photoDataUrl) photoPath = saveDataUrl(form.photoDataUrl, `photo-${newStaffId}`);
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message });
+    }
+    const cols = Object.keys(profile);
+
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      if (newStaffId !== staffId) moveUserReferences(staffId, newStaffId);
+      run(
+        `UPDATE users
+         SET id = ?, role = ?, name = ?, first_name = ?, initials = ?, teacher_type = ?, chip = ?, photo_path = ?,
+             ${cols.map(col => `${col} = ?`).join(', ')}
+             ${password ? ', password = ?, password_unset = 0' : ''}
+         WHERE id = ?`,
+        newStaffId, role, name, firstName, initials,
+        role === 'teacher' ? teacherType : null, role === 'teacher' ? name.toUpperCase() : null, photoPath,
+        ...cols.map(col => profile[col]),
+        ...(password ? [hashPassword(password)] : []),
+        staffId
+      );
+      if (wasOwner && newStaffId !== staffId) setMeta('owner_admin_id', newStaffId);
+      if (role !== 'admin') run('UPDATE users SET super_admin = 0 WHERE id = ?', newStaffId);
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
     }
 
-    run(
-      `UPDATE users
-       SET role = ?, name = ?, first_name = ?, initials = ?, teacher_type = ?, chip = ?
-           ${password ? ', password = ?' : ''}
-       WHERE id = ?`,
-      ...(password
-        ? [role, name, firstName, initials, role === 'teacher' ? teacherType : null, role === 'teacher' ? name.toUpperCase() : null, hashPassword(password), staffId]
-        : [role, name, firstName, initials, role === 'teacher' ? teacherType : null, role === 'teacher' ? name.toUpperCase() : null, staffId])
-    );
+    return sendJson(res, 200, { ok: true, id: newStaffId, generatedPassword, setup: adminSetupPayload() });
+  }
 
+  // Staff Profile › Password Update: a temporary password the staff member must change
+  const staffPasswordMatch = url.pathname.match(/^\/api\/admin\/staff\/([^/]+)\/password$/);
+  if (req.method === 'POST' && staffPasswordMatch) {
+    const user = requireUser(req, res, 'admin');
+    if (!user) return;
+    const staffId = decodeURIComponent(staffPasswordMatch[1]).trim().toUpperCase();
+    const staff = one("SELECT * FROM users WHERE id = ? AND role IN ('teacher', 'admin', 'staff')", staffId);
+    if (!staff) return sendJson(res, 404, { error: 'Staff member not found' });
+    if (staff.role === 'staff') return sendJson(res, 400, { error: 'This staff member has no portal login' });
+    if (staffId === user.id) return sendJson(res, 400, { error: 'Change your own password from your Profile page' });
+    const guard = adminGuard(user, staffId);
+    if (guard) return sendJson(res, 403, { error: guard });
+    const body = await readJson(req);
+    let password = String(body.value ?? '');
+    let generatedPassword = null;
+    if (body.generate) {
+      do password = crypto.randomBytes(6).toString('base64').replace(/[^A-Za-z]/g, '').slice(0, 5) + crypto.randomInt(100, 1000);
+      while (security.passwordProblem(password, staff));
+      generatedPassword = password;
+    } else {
+      if (password !== String(body.confirm ?? '')) return sendJson(res, 400, { error: 'The two entries do not match' });
+      const problem = security.passwordProblem(password, staff);
+      if (problem) return sendJson(res, 400, { error: problem });
+    }
+    // (the password_reset trigger marks it as set by an admin: changed at next sign-in)
+    run('UPDATE users SET password = ?, password_unset = 0 WHERE id = ?', hashPassword(password), staffId);
+    run('DELETE FROM sessions WHERE user_id = ?', staffId);
+    security.audit(req, user, 'Set a staff password', `${staff.name} (${staffId})`);
+    return sendJson(res, 200, { ok: true, generatedPassword, setup: adminSetupPayload() });
+  }
+
+  // Make / remove super admin: only the main super admin may do this
+  const superAdminMatch = url.pathname.match(/^\/api\/admin\/staff\/([^/]+)\/super-admin$/);
+  if (req.method === 'PUT' && superAdminMatch) {
+    const user = requireUser(req, res, 'admin');
+    if (!user) return;
+    if (adminLevel(user) !== 'owner') return sendJson(res, 403, { error: 'Only the main super admin can make or remove super admins' });
+    const targetId = decodeURIComponent(superAdminMatch[1]).trim().toUpperCase();
+    const level = adminLevel(targetId);
+    if (!level) return sendJson(res, 400, { error: 'Only administrators can be made super admins. Change their staff type to Administrator first.' });
+    if (level === 'owner') return sendJson(res, 400, { error: 'The main super admin is always a super admin' });
+    const on = !!(await readJson(req)).on;
+    run('UPDATE users SET super_admin = ? WHERE id = ?', on ? 1 : 0, targetId);
+    return sendJson(res, 200, { ok: true, adminLevel: adminLevel(targetId), setup: adminSetupPayload() });
+  }
+
+  // Reset a staff member's password: a new one is made and shown to the admin once; the
+  // staff member is signed out and chooses their own when they next sign in
+  const resetPasswordMatch = url.pathname.match(/^\/api\/admin\/staff\/([^/]+)\/reset-password$/);
+  if (req.method === 'POST' && resetPasswordMatch) {
+    const user = requireUser(req, res, 'admin');
+    if (!user) return;
+    const targetId = decodeURIComponent(resetPasswordMatch[1]).trim().toUpperCase();
+    const target = one("SELECT id, role, name FROM users WHERE id = ? AND role <> 'student'", targetId);
+    if (!target) return sendJson(res, 404, { error: 'Staff account not found' });
+    if (targetId === user.id) return sendJson(res, 400, { error: 'Change your own password under My Account' });
+    if (target.role === 'staff') return sendJson(res, 400, { error: "This staff member doesn't sign in, so they have no password" });
+    const guard = adminGuard(user, targetId);
+    if (guard) return sendJson(res, 403, { error: guard });
+    // no 0/O or 1/l/I, so it reads out clearly
+    const letters = 'abcdefghjkmnpqrstuvwxyz', digits = '23456789';
+    const password = Array.from({ length: 4 }, () => letters[crypto.randomInt(letters.length)]).join('') +
+      Array.from({ length: 4 }, () => digits[crypto.randomInt(digits.length)]).join('');
+    run('UPDATE users SET password = ?, password_unset = 0, reset_token = NULL, reset_token_expires = NULL WHERE id = ?', hashPassword(password), targetId);
+    run('DELETE FROM sessions WHERE user_id = ?', targetId);
+    security.audit(req, user, 'Reset a staff password', `${target.name} (${targetId})`);
+    return sendJson(res, 200, { ok: true, password, setup: adminSetupPayload() });
+  }
+
+  const staffDeleteMatch = url.pathname.match(/^\/api\/admin\/staff\/([^/]+)$/);
+  if (req.method === 'DELETE' && staffDeleteMatch) {
+    const user = requireUser(req, res, 'admin');
+    if (!user) return;
+    const staffId = decodeURIComponent(staffDeleteMatch[1]).trim().toUpperCase();
+    if (staffId === user.id) return sendJson(res, 400, { error: 'You cannot delete your own account' });
+    // Admin accounts follow the admin levels: super admins remove ordinary
+    // admins, only the main super admin removes super admins, nobody removes the main one
+    const teacher = one("SELECT id FROM users WHERE id = ? AND role IN ('teacher', 'staff', 'admin')", staffId);
+    if (!teacher) return sendJson(res, 404, { error: 'Staff member not found' });
+    const guard = adminGuard(user, staffId);
+    if (guard) return sendJson(res, 403, { error: guard });
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      run('DELETE FROM sessions WHERE user_id = ?', staffId);
+      run("DELETE FROM users WHERE id = ? AND role IN ('teacher', 'staff', 'admin')", staffId);
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      if (String(err.message).includes('FOREIGN KEY constraint failed')) {
+        return sendJson(res, 409, { error: 'This staff member is linked to school records. Reassign or remove those references before deleting them.' });
+      }
+      throw err;
+    }
     return sendJson(res, 200, { ok: true, setup: adminSetupPayload() });
   }
 
   if (req.method === 'POST' && url.pathname === '/api/admin/staff') {
     const user = requireUser(req, res, 'admin');
     if (!user) return;
-    const body = await readJson(req);
-    const id = cleanText(body.id).toUpperCase();
-    const name = cleanText(body.name);
-    const password = cleanText(body.password);
-    const role = cleanText(body.role);
-    const teacherType = cleanText(body.teacherType);
-    const initials = cleanText(body.initials).toUpperCase() || initialsFromName(name);
-    const firstName = cleanText(body.firstName) || firstNameFromName(name);
+    const form = readStaffForm(await readJson(req));
+    if (form.error) return sendJson(res, 400, { error: form.error });
+    const { role, teacherType, name, firstName, initials, profile, classCode } = form;
+    if (role === 'admin' && form.staffType !== 'accountant' && adminLevel(user) === 'admin') {
+      return sendJson(res, 403, { error: 'Only a super admin can add an administrator' });
+    }
+    if (!profile.email) return sendJson(res, 400, { error: 'Email is required' });
+    if (role === 'teacher' && teacherType === 'class_teacher' && !classCode) {
+      return sendJson(res, 400, { error: 'Choose a class for this Class Teacher' });
+    }
+    const id = form.id || nextStaffUserId(role, form.staffType);
+    if (!/^[A-Z0-9][A-Z0-9-]{1,29}$/.test(id)) return sendJson(res, 400, { error: 'Staff ID may only use letters, numbers and dashes' });
+    if (isNonTeachingStaff(role, form.staffType) && NOT_STAFF_ID.test(id)) return sendJson(res, 400, { error: 'Non-teaching staff (e.g. Accountants / Bursary Officers) get STF- IDs: leave Staff ID blank for the next one' });
+    if (one('SELECT id FROM users WHERE id = ?', id)) return sendJson(res, 409, { error: 'A staff member with that ID already exists' });
+    // Records-only staff never sign in, so they get an unguessable password nobody sees.
+    let generatedPassword = null;
+    let password = form.password;
+    if (role === 'staff') password = crypto.randomBytes(24).toString('hex');
+    else if (form.autoPassword || !password) {
+      if (!form.autoPassword) return sendJson(res, 400, { error: 'Enter a password or tick Auto Generate Password' });
+      password = generatedPassword = String(crypto.randomInt(100000, 1000000));
+    }
 
-    if (!id || !name || !password || !role) {
-      return sendJson(res, 400, { error: 'Staff ID, name, role, and password are required' });
+    let photoPath = null;
+    try {
+      if (form.photoDataUrl) photoPath = saveDataUrl(form.photoDataUrl, `photo-${id}`);
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message });
     }
-    if (!['teacher', 'admin'].includes(role)) {
-      return sendJson(res, 400, { error: 'Staff role must be teacher or admin' });
-    }
-    if (role === 'teacher' && !['class_teacher', 'subject_teacher'].includes(teacherType)) {
-      return sendJson(res, 400, { error: 'Teacher type is required for teacher staff' });
-    }
-
+    const cols = Object.keys(profile);
+    db.exec('BEGIN IMMEDIATE');
     try {
       run(
-        `INSERT INTO users (id, role, password, name, first_name, initials, teacher_type, chip)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        id,
-        role,
-        hashPassword(password),
-        name,
-        firstName,
-        initials,
-        role === 'teacher' ? teacherType : null,
-        role === 'teacher' ? name.toUpperCase() : null
+        `INSERT INTO users (id, role, password, name, first_name, initials, teacher_type, chip, photo_path, ${cols.join(', ')})
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ${cols.map(() => '?').join(', ')})`,
+        id, role, hashPassword(password), name, firstName, initials,
+        role === 'teacher' ? teacherType : null, role === 'teacher' ? name.toUpperCase() : null, photoPath,
+        ...cols.map(col => profile[col])
       );
-    } catch (err) {
-      if (String(err.message).includes('UNIQUE')) {
-        return sendJson(res, 409, { error: 'A staff user with that ID already exists' });
+      if (role === 'teacher' && teacherType === 'class_teacher') {
+        const assignment = assignClassTeacherToClass(id, classCode, true);
+        if (assignment.error) throw Object.assign(new Error(assignment.error), { status: 400 });
       }
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      if (err.status === 400) return sendJson(res, 400, { error: err.message });
       throw err;
     }
 
     return sendJson(res, 201, {
       ok: true,
+      id,
+      generatedPassword,
       setup: adminSetupPayload(),
     });
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/admin/class-teacher-assignments') {
+    const user = requireUser(req, res, 'admin');
+    if (!user) return;
+    const body = await readJson(req);
+    const teacherId = cleanText(body.teacherId).toUpperCase();
+    const classCode = cleanText(body.classCode).toUpperCase();
+    const result = assignClassTeacherToClass(teacherId, classCode);
+    if (result.error) return sendJson(res, 400, { error: result.error });
+    return sendJson(res, 200, { ok: true, setup: adminSetupPayload() });
+  }
+
+  // ── Staff list: Action on Selected ──
+  if (req.method === 'POST' && url.pathname === '/api/admin/staff/bulk') {
+    const user = requireUser(req, res, 'admin');
+    if (!user) return;
+    const body = await readJson(req);
+    const action = cleanText(body.action);
+    const ids = [...new Set((Array.isArray(body.ids) ? body.ids : []).map(id => cleanText(id).toUpperCase()).filter(Boolean))];
+    if (!['activate', 'deactivate', 'archive', 'restore'].includes(action)) return sendJson(res, 400, { error: 'Choose an action' });
+    if (!ids.length) return sendJson(res, 400, { error: 'Tick at least one staff member first' });
+    let done = 0;
+    const skipped = [];
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const id of ids) {
+        const staff = one("SELECT id, name, role FROM users WHERE id = ? AND role IN ('teacher', 'admin', 'staff')", id);
+        if (!staff) { skipped.push(`${id}: not found`); continue; }
+        if (id === user.id && action !== 'restore' && action !== 'activate') { skipped.push(`${staff.name}: that's your own account`); continue; }
+        const guard = id === user.id ? null : adminGuard(user, id);
+        if (guard) { skipped.push(`${staff.name}: ${guard.toLowerCase()}`); continue; }
+        if ((action === 'activate' || action === 'deactivate') && staff.role === 'staff') { skipped.push(`${staff.name}: has no portal login`); continue; }
+        if (action === 'activate') run('UPDATE users SET active = 1 WHERE id = ?', id);
+        if (action === 'deactivate') { run('UPDATE users SET active = 0 WHERE id = ?', id); run('DELETE FROM sessions WHERE user_id = ?', id); }
+        // archiving also signs them out and switches off their login
+        if (action === 'archive') { run('UPDATE users SET archived = 1, active = 0 WHERE id = ?', id); run('DELETE FROM sessions WHERE user_id = ?', id); }
+        if (action === 'restore') run('UPDATE users SET archived = 0 WHERE id = ?', id);
+        done++;
+      }
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+    return sendJson(res, 200, { ok: true, done, skipped, setup: adminSetupPayload() });
+  }
+
+  // ── Staff Designations manager ──
+  const designationMatch = url.pathname.match(/^\/api\/admin\/staff-designations\/(\d+)$/);
+  if ((req.method === 'PUT' || req.method === 'DELETE') && designationMatch) {
+    const user = requireUser(req, res, 'admin');
+    if (!user) return;
+    const existing = one('SELECT id, name FROM staff_designations WHERE id = ?', Number(designationMatch[1]));
+    if (!existing) return sendJson(res, 404, { error: 'Designation not found' });
+    if (req.method === 'DELETE') {
+      run('DELETE FROM staff_designations WHERE id = ?', existing.id);
+      return sendJson(res, 200, { ok: true, setup: adminSetupPayload() });
+    }
+    const name = cleanText((await readJson(req)).name).slice(0, 80);
+    if (!name) return sendJson(res, 400, { error: 'Enter a designation name' });
+    const clash = one('SELECT id FROM staff_designations WHERE name = ? AND id != ?', name, existing.id);
+    if (clash) return sendJson(res, 409, { error: 'That designation already exists' });
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      run('UPDATE staff_designations SET name = ? WHERE id = ?', name, existing.id);
+      // staff who had the old name follow the rename
+      run('UPDATE users SET designation = ? WHERE designation = ? COLLATE NOCASE', name, existing.name);
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+    return sendJson(res, 200, { ok: true, setup: adminSetupPayload() });
+  }
+
+  // ── Bulk Import: template ──
+  if (req.method === 'GET' && url.pathname === '/api/admin/staff/template.xlsx') {
+    const user = requireUser(req, res, 'admin');
+    if (!user) return;
+    const typeLabels = STAFF_TYPES.map(([, label]) => label);
+    const file = xlsxWorkbook('Staff', STAFF_IMPORT_COLUMNS.map(([label]) => label), [], {
+      required: STAFF_IMPORT_COLUMNS.map(([, , required]) => required),
+      lists: { 0: typeLabels, 5: ['Male', 'Female'], 23: ['Class Teacher', 'Subject Teacher'] },
+      blankRows: 200,
+    });
+    res.writeHead(200, {
+      'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      'Content-Disposition': 'attachment; filename="Staff-Import-Template.xlsx"',
+      'Content-Length': file.length,
+    });
+    return res.end(file);
+  }
+
+  // ── Bulk Import: upload ──
+  if (req.method === 'POST' && url.pathname === '/api/admin/staff/import') {
+    const user = requireUser(req, res, 'admin');
+    if (!user) return;
+    const body = await readJson(req);
+    const match = cleanText(body.fileDataUrl).match(/^data:[^;]*;base64,(.+)$/);
+    if (!match) return sendJson(res, 400, { error: 'Choose the staff spreadsheet (.xlsx) file' });
+    const defaultPassword = cleanText(body.defaultPassword);
+    if (defaultPassword && defaultPassword.length < 4) return sendJson(res, 400, { error: 'The default password must be at least 4 characters' });
+    let headers;
+    let rows;
+    try {
+      ({ headers, rows } = parseXlsxFirstSheet(Buffer.from(match[1], 'base64')));
+    } catch (err) {
+      return sendJson(res, 400, { error: `Could not read this file: ${err.message}` });
+    }
+    const key = h => String(h || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+    const keys = headers.map(key);
+    const col = Object.fromEntries(STAFF_IMPORT_COLUMNS.map(([label, field]) => [field, keys.indexOf(key(label))]));
+    if (col.staffType === -1 || col.firstName === -1 || col.email === -1) {
+      return sendJson(res, 400, { error: 'This is not the staff import template — Staff Type, First Name and Email columns are missing. Download the template and use it.' });
+    }
+    if (rows.length > 500) return sendJson(res, 400, { error: 'Import at most 500 staff at a time' });
+    const typeByLabel = Object.fromEntries(STAFF_TYPES.flatMap(([value, label]) => [[key(label), value], [key(value), value]]));
+    typeByLabel[key('Accountant')] = 'accountant';
+    typeByLabel[key('General Staff')] = 'general_staff';
+    typeByLabel[key('Admin')] = 'admin';
+    const created = [];
+    const errors = [];
+    rows.forEach((row, r) => {
+      const rowNo = r + 2;
+      const value = field => {
+        const i = col[field];
+        if (i === undefined || i === -1) return '';
+        const raw = row[i];
+        return ['dob', 'dateOfAppointment', 'dateStarted'].includes(field) ? spreadsheetDate(raw) : cleanText(raw);
+      };
+      const form = readStaffForm({
+        ...Object.fromEntries(STAFF_IMPORT_COLUMNS.map(([, field]) => [field, value(field)])),
+        staffType: typeByLabel[key(value('staffType'))] || '',
+        teacherType: /class/i.test(value('teacherType')) ? 'class_teacher' : 'subject_teacher',
+      });
+      if (form.error) return errors.push({ row: rowNo, message: form.error });
+      const { role, teacherType, name, firstName, initials, profile } = form;
+      if (role === 'admin' && form.staffType !== 'accountant' && adminLevel(user) === 'admin') return errors.push({ row: rowNo, message: 'Only a super admin can add an administrator' });
+      if (!profile.email) return errors.push({ row: rowNo, message: 'Email is required' });
+      const classCode = cleanText(value('classCode')).toUpperCase();
+      if (role === 'teacher' && teacherType === 'class_teacher' && !classCode) return errors.push({ row: rowNo, message: 'Class Teacher needs a Class' });
+      const id = form.id || nextStaffUserId(role, form.staffType);
+      if (!/^[A-Z0-9][A-Z0-9-]{1,29}$/.test(id)) return errors.push({ row: rowNo, message: `Staff ID "${id}" may only use letters, numbers and dashes` });
+      if (isNonTeachingStaff(role, form.staffType) && NOT_STAFF_ID.test(id)) return errors.push({ row: rowNo, message: `Non-teaching staff get STF- IDs, not ${id}` });
+      if (one('SELECT id FROM users WHERE id = ?', id)) return errors.push({ row: rowNo, message: `Staff ID ${id} already exists` });
+      // records-only staff never sign in; sign-in staff get the default password, or a generated one shown once
+      const generated = role !== 'staff' && !defaultPassword ? String(crypto.randomInt(100000, 1000000)) : null;
+      const password = role === 'staff' ? crypto.randomBytes(24).toString('hex') : defaultPassword || generated;
+      const cols = Object.keys(profile);
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        run(
+          `INSERT INTO users (id, role, password, name, first_name, initials, teacher_type, chip, ${cols.join(', ')})
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ${cols.map(() => '?').join(', ')})`,
+          id, role, hashPassword(password), name, firstName, initials,
+          role === 'teacher' ? teacherType : null, role === 'teacher' ? name.toUpperCase() : null,
+          ...cols.map(c => profile[c])
+        );
+        if (role === 'teacher' && teacherType === 'class_teacher') {
+          const assignment = assignClassTeacherToClass(id, classCode, true);
+          if (assignment.error) throw Object.assign(new Error(assignment.error), { rowError: true });
+        }
+        db.exec('COMMIT');
+        created.push({ row: rowNo, id, name, type: STAFF_TYPES.find(([k]) => k === form.staffType)?.[1], password: generated });
+      } catch (err) {
+        db.exec('ROLLBACK');
+        if (!err.rowError) throw err;
+        errors.push({ row: rowNo, message: err.message });
+      }
+    });
+    if (!created.length && !errors.length) return sendJson(res, 400, { error: 'The spreadsheet has no staff rows' });
+    return sendJson(res, 200, { ok: true, created, errors, setup: adminSetupPayload() });
+  }
+
+  // ── Export List → XLSX (the page sends the rows it is showing) ──
+  if (req.method === 'POST' && url.pathname === '/api/admin/staff/export.xlsx') {
+    const user = requireUser(req, res, 'admin');
+    if (!user) return;
+    const body = await readJson(req);
+    const headers = (Array.isArray(body.headers) ? body.headers : []).map(h => cleanText(h).slice(0, 80));
+    const rows = (Array.isArray(body.rows) ? body.rows : []).slice(0, 5000)
+      .map(row => (Array.isArray(row) ? row : []).slice(0, headers.length).map(v => String(v ?? '').slice(0, 2000)));
+    if (!headers.length) return sendJson(res, 400, { error: 'Nothing to export' });
+    const file = xlsxWorkbook(cleanText(body.sheetName).slice(0, 31) || 'Staff', headers, rows, {});
+    res.writeHead(200, {
+      'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      'Content-Disposition': 'attachment; filename="staff-employees.xlsx"',
+      'Content-Length': file.length,
+    });
+    return res.end(file);
+  }
+
+  // Add Staff → Designation → "+ Add New"
+  if (req.method === 'POST' && url.pathname === '/api/admin/staff-designations') {
+    const user = requireUser(req, res, 'admin');
+    if (!user) return;
+    const name = cleanText((await readJson(req)).name).slice(0, 80);
+    if (!name) return sendJson(res, 400, { error: 'Enter a designation name' });
+    run('INSERT OR IGNORE INTO staff_designations (name) VALUES (?)', name);
+    const saved = one('SELECT name FROM staff_designations WHERE name = ?', name).name;
+    return sendJson(res, 200, { ok: true, name: saved, designations: all('SELECT name FROM staff_designations ORDER BY name').map(row => row.name) });
+  }
+
+  if ((req.method === 'POST' || req.method === 'DELETE') && url.pathname === '/api/admin/subject-teacher-assignments') {
+    const user = requireUser(req, res, 'admin');
+    if (!user) return;
+    if (req.method === 'POST') {
+      const body = await readJson(req);
+      const teacherId = cleanText(body.teacherId).toUpperCase();
+      const subjectId = Number(body.subjectId);
+      const result = assignSubjectTeacherAcrossClasses(teacherId, subjectId, Array.isArray(body.classCodes) ? body.classCodes : null);
+      if (result.error) return sendJson(res, 400, { error: result.error });
+      return sendJson(res, 200, { ok: true, ...result, setup: adminSetupPayload() });
+    }
+    // one class (classCode), or every class the teacher has the subject in
+    const teacherId = cleanText(url.searchParams.get('teacherId')).toUpperCase();
+    const subjectId = Number(url.searchParams.get('subjectId'));
+    const classCode = cleanText(url.searchParams.get('classCode')).toUpperCase();
+    const hasSavedResults = one(
+      `SELECT COUNT(*) AS count FROM result_batches
+       WHERE assignment_id IN (SELECT id FROM teacher_assignments WHERE teacher_id = ? AND subject_id = ? AND teacher_type = 'subject_teacher' AND (? = '' OR class_code = ?))`,
+      teacherId,
+      subjectId,
+      classCode,
+      classCode
+    ).count;
+    if (hasSavedResults) return sendJson(res, 409, { error: 'This subject has saved results. Reassign it to another Subject Teacher instead of removing it.' });
+    run("DELETE FROM teacher_assignments WHERE teacher_id = ? AND subject_id = ? AND teacher_type = 'subject_teacher' AND (? = '' OR class_code = ?)", teacherId, subjectId, classCode, classCode);
+    return sendJson(res, 200, { ok: true, setup: adminSetupPayload() });
+  }
+
+  // The Class Teacher Subjects table: which subjects the class teacher handles in a class
+  if (req.method === 'POST' && url.pathname === '/api/admin/class-teacher-subjects') {
+    const user = requireUser(req, res, 'admin');
+    if (!user) return;
+    const body = await readJson(req);
+    const result = setClassTeacherSubjects(cleanText(body.classCode).toUpperCase(), body.subjectIds, body.handover || {});
+    if (result.error) return sendJson(res, 400, { error: result.error });
+    return sendJson(res, 200, { ok: true, notes: result.notes, setup: adminSetupPayload() });
   }
 
   if ((req.method === 'POST' || req.method === 'PUT') && url.pathname === '/api/admin/teacher-assignments') {
@@ -6310,52 +8451,30 @@ async function handleApi(req, res, url) {
     if (!['class_teacher', 'subject_teacher'].includes(teacherType)) {
       return sendJson(res, 400, { error: 'Teacher type is required' });
     }
-    const teacher = one('SELECT id FROM users WHERE id = ? AND role = ?', teacherId, 'teacher');
-    const cls = one('SELECT code FROM classes WHERE code = ?', classCode);
-    const subject = one('SELECT id FROM subjects WHERE id = ?', subjectId);
-    if (!teacher || !cls || !subject) {
-      return sendJson(res, 400, { error: 'Teacher, class, and subject must be valid' });
-    }
-
-    try {
-      if (req.method === 'POST') {
-        run(
-          'INSERT INTO teacher_assignments (teacher_id, teacher_type, class_code, subject_id) VALUES (?, ?, ?, ?)',
-          teacherId,
-          teacherType,
-          classCode,
-          subjectId
-        );
-      } else {
-        const id = Number(body.id);
-        if (!id) return sendJson(res, 400, { error: 'Assignment id is required for updates' });
-        run(
-          'UPDATE teacher_assignments SET teacher_id = ?, teacher_type = ?, class_code = ?, subject_id = ? WHERE id = ?',
-          teacherId,
-          teacherType,
-          classCode,
-          subjectId,
-          id
-        );
-      }
-    } catch (err) {
-      if (String(err.message).includes('UNIQUE')) {
-        return sendJson(res, 409, { error: 'That assignment already exists' });
-      }
-      throw err;
-    }
-
-    return sendJson(res, 200, {
-      ok: true,
-      setup: adminSetupPayload(),
-    });
+    const result = teacherType === 'class_teacher'
+      ? assignClassTeacherToClass(teacherId, classCode)
+      : assignSubjectTeacherAcrossClasses(teacherId, subjectId, Array.isArray(body.classCodes) ? body.classCodes : null);
+    if (result.error) return sendJson(res, 400, { error: result.error });
+    return sendJson(res, 200, { ok: true, setup: adminSetupPayload() });
   }
 
   const deleteMatch = url.pathname.match(/^\/api\/admin\/teacher-assignments\/(\d+)$/);
   if (req.method === 'DELETE' && deleteMatch) {
     const user = requireUser(req, res, 'admin');
     if (!user) return;
-    run('DELETE FROM teacher_assignments WHERE id = ?', Number(deleteMatch[1]));
+    const assignment = one('SELECT teacher_id AS teacherId, subject_id AS subjectId, teacher_type AS teacherType FROM teacher_assignments WHERE id = ?', Number(deleteMatch[1]));
+    if (!assignment) return sendJson(res, 404, { error: 'Teacher assignment not found' });
+    if (assignment.teacherType === 'class_teacher') {
+      return sendJson(res, 400, { error: 'Class Teacher core assignments are managed through the class assignment form' });
+    }
+    const hasSavedResults = one(
+      `SELECT COUNT(*) AS count FROM result_batches
+       WHERE assignment_id IN (SELECT id FROM teacher_assignments WHERE teacher_id = ? AND subject_id = ? AND teacher_type = 'subject_teacher')`,
+      assignment.teacherId,
+      assignment.subjectId
+    ).count;
+    if (hasSavedResults) return sendJson(res, 409, { error: 'This subject has saved results. Reassign it to another Subject Teacher instead of removing it.' });
+    run("DELETE FROM teacher_assignments WHERE teacher_id = ? AND subject_id = ? AND teacher_type = 'subject_teacher'", assignment.teacherId, assignment.subjectId);
     return sendJson(res, 200, {
       ok: true,
       setup: adminSetupPayload(),
@@ -6482,6 +8601,9 @@ async function handleApi(req, res, url) {
     const name = cleanText(body.name);
     const formTeacherId = cleanText(body.formTeacherId).toUpperCase() || null;
     if (!name) return sendJson(res, 400, { error: 'Class arm name is required' });
+    if (formTeacherId && !one("SELECT id FROM users WHERE id = ? AND role = 'teacher' AND teacher_type = 'class_teacher'", formTeacherId)) {
+      return sendJson(res, 400, { error: 'A class form teacher must have the Class Teacher role' });
+    }
     run('UPDATE class_arms SET name = ?, form_teacher_id = ? WHERE id = ?', name, formTeacherId, id);
     return sendJson(res, 200, { ok: true, setup: adminSetupPayload() });
   }
@@ -6538,7 +8660,36 @@ async function handleApi(req, res, url) {
   if (req.method === 'DELETE' && subjectMatch) {
     const user = requireUser(req, res, 'admin');
     if (!user) return;
-    run('DELETE FROM subjects WHERE id = ?', Number(subjectMatch[1]));
+    const id = Number(subjectMatch[1]);
+    const subject = one('SELECT id, name FROM subjects WHERE id = ?', id);
+    if (!subject) return sendJson(res, 404, { error: 'Subject not found' });
+    const usage = subjectUsage(id);
+    if ((usage.questions || usage.scores) && url.searchParams.get('force') !== '1') {
+      return sendJson(res, 409, { needsConfirm: true, ...usage });
+    }
+    // deleting regardless takes the subject's questions, scores and timetable entries with it
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      run('DELETE FROM result_batches WHERE subject_id = ?', id);
+      run('DELETE FROM teacher_assignments WHERE subject_id = ?', id);
+      run('DELETE FROM cbt_questions WHERE subject_id = ?', id);
+      run('DELETE FROM cbt_schedule_subjects WHERE subject_id = ?', id);
+      run('DELETE FROM exam_schedule WHERE subject_id = ?', id);
+      run('DELETE FROM class_teacher_subjects WHERE subject_id = ?', id);
+      run('UPDATE cbt_instruction_sets SET subject_id = NULL WHERE subject_id = ?', id);
+      run('UPDATE attendance_records SET subject_id = NULL WHERE subject_id = ?', id);
+      run('DELETE FROM subjects WHERE id = ?', id);
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      if (String(err.message).includes('FOREIGN KEY')) {
+        return sendJson(res, 400, { error: 'This subject is still used elsewhere, so it could not be deleted' });
+      }
+      throw err;
+    }
+    if (usage.questions || usage.scores) {
+      security.audit(req, user, 'Deleted subject with questions/scores', `${subject.name}: ${usage.questions} questions, ${usage.scores} scores`);
+    }
     return sendJson(res, 200, { ok: true, setup: adminSetupPayload() });
   }
 
@@ -6579,9 +8730,16 @@ async function handleApi(req, res, url) {
       ? body.assistingTeacherIds.map(id => cleanText(id).toUpperCase()).filter(Boolean).join(',')
       : null;
     if (!subjectId || !classCode) return sendJson(res, 400, { error: 'Subject and class are required' });
+    const selectedTeacherIds = [teacherInChargeId, ...(assistingTeacherIds || '').split(',')].filter(Boolean);
+    if (selectedTeacherIds.length) return sendJson(res, 400, { error: 'Assign Subject Teachers from the Assign Teacher tab so the subject applies across all levels' });
     const subject = one('SELECT id FROM subjects WHERE id = ?', subjectId);
     const cls = one('SELECT code FROM classes WHERE code = ?', classCode);
     if (!subject || !cls) return sendJson(res, 400, { error: 'Subject and class must be valid' });
+    // UNIQUE doesn't catch repeats when the arm or term is left as All (NULL), nor a row
+    // for one arm or term when the class already has the subject for all of them
+    if (coveringClassSubject(subjectId, classCode, classArmId, term)) {
+      return sendJson(res, 409, { error: 'This subject is already assigned to that class/arm/term' });
+    }
     try {
       run(
         `INSERT INTO class_subjects
@@ -6603,6 +8761,8 @@ async function handleApi(req, res, url) {
       }
       throw err;
     }
+    // in the nursery classes the class teacher teaches everything, so a new subject goes to them
+    if (NURSERY_CLASS_SUBJECTS[classCode]) giveSubjectsToClassTeacher(classCode, [subjectId]);
     return sendJson(res, 201, { ok: true, setup: adminSetupPayload() });
   }
 
@@ -6623,6 +8783,8 @@ async function handleApi(req, res, url) {
     const assistingTeacherIds = Array.isArray(body.assistingTeacherIds)
       ? body.assistingTeacherIds.map(tid => cleanText(tid).toUpperCase()).filter(Boolean).join(',')
       : null;
+    const selectedTeacherIds = [teacherInChargeId, ...(assistingTeacherIds || '').split(',')].filter(Boolean);
+    if (selectedTeacherIds.length) return sendJson(res, 400, { error: 'Assign Subject Teachers from the Assign Teacher tab so the subject applies across all levels' });
     run(
       `UPDATE class_subjects
        SET class_arm_id = ?, term = ?, pass_mark = ?, full_mark = ?, attributes = ?, teacher_in_charge_id = ?, assisting_teacher_ids = ?
@@ -6642,7 +8804,14 @@ async function handleApi(req, res, url) {
   if (req.method === 'DELETE' && classSubjectMatch) {
     const user = requireUser(req, res, 'admin');
     if (!user) return;
-    run('DELETE FROM class_subjects WHERE id = ?', Number(classSubjectMatch[1]));
+    const cs = one('SELECT id, subject_id, class_code FROM class_subjects WHERE id = ?', Number(classSubjectMatch[1]));
+    if (!cs) return sendJson(res, 404, { error: 'Class subject not found' });
+    const usage = subjectUsage(cs.subject_id, cs.class_code);
+    if ((usage.questions || usage.scores) && url.searchParams.get('force') !== '1') {
+      return sendJson(res, 409, { needsConfirm: true, ...usage });
+    }
+    // only the class's link goes; its saved questions and scores stay
+    run('DELETE FROM class_subjects WHERE id = ?', cs.id);
     return sendJson(res, 200, { ok: true, setup: adminSetupPayload() });
   }
 
@@ -6653,93 +8822,22 @@ async function handleApi(req, res, url) {
     const examType  = url.searchParams.get('examType');
     const classArmId = url.searchParams.get('classArmId') ? Number(url.searchParams.get('classArmId')) : null;
     if (!classCode || !examType) return sendJson(res, 400, { error: 'classCode and examType required' });
-    const academic = activeAcademic();
-    if (!academic) return sendJson(res, 400, { error: 'No active academic term' });
+    if (!activeAcademic()) return sendJson(res, 400, { error: 'No active academic term' });
+    return sendJson(res, 200, broadsheetPayload(classCode, examType, classArmId));
+  }
 
-    const students = classArmId
-      ? all(
-          `SELECT id, name, initials, gender, att FROM students WHERE class_code = ? AND class_arm_id = ? ORDER BY name`,
-          classCode, classArmId
-        )
-      : all(
-          `SELECT id, name, initials, gender, att FROM students WHERE class_code = ? ORDER BY name`,
-          classCode
-        );
-    const batches = all(
-      `SELECT rb.id, rb.subject_id AS subjectId,
-              s.name AS subjectName, s.code AS subjectCode,
-              u.name AS teacherName
-       FROM result_batches rb
-       JOIN subjects s ON s.id = rb.subject_id
-       JOIN users u ON u.id = rb.teacher_id
-       WHERE rb.class_code = ? AND rb.exam_type = ? AND rb.academic_id = ?`,
-      classCode, examType, academic.id
-    );
-    const seen = new Set();
-    const subjects = [];
-    for (const b of batches) {
-      if (!seen.has(b.subjectId)) { seen.add(b.subjectId); subjects.push({ id: b.subjectId, name: b.subjectName, code: b.subjectCode, teacherName: b.teacherName, batchId: b.id }); }
-    }
-    const scoreMatrix = {};
-    for (const sub of subjects) {
-      const entries = all(
-        `SELECT student_id AS sid, ca_score AS ca, exam_score AS ex, total_score AS tot, is_absent AS isAbsent
-         FROM result_entries WHERE batch_id = ? AND is_excluded = 0`,
-        sub.batchId
-      );
-      for (const e of entries) {
-        if (!scoreMatrix[e.sid]) scoreMatrix[e.sid] = {};
-        // Absent entries are kept out of the matrix entirely so every average/
-        // ranking calculation below (which only ever reads existing matrix
-        // entries) naturally treats them the same as "no score yet" — never
-        // counted, never dragging an average down.
-        if (!e.isAbsent) scoreMatrix[e.sid][sub.id] = { ca: e.ca, ex: e.ex, tot: e.tot };
-      }
-    }
-    const subjMax = maxScoreForExamType(examType);
-    const studentData = students.map(st => {
-      let grand = 0; let counted = 0;
-      for (const sub of subjects) { const s = scoreMatrix[st.id]?.[sub.id]; if (s) { grand += s.tot; counted++; } }
-      const maxPoss = counted * subjMax;
-      return { ...st, grandTotal: grand, maxPossible: maxPoss, avgPct: maxPoss > 0 ? +(grand / maxPoss * 100).toFixed(2) : 0 };
-    });
-    const sorted = [...studentData].sort((a, b) => b.grandTotal - a.grandTotal);
-    const posMap = {};
-    sorted.forEach((s, i) => { posMap[s.id] = i + 1; });
-    const rankedStudents = studentData.map(s => {
-      const { teacherComment, headComment } = resolveReportComments({
-        academicId: academic.id, studentId: s.id, examType, average: s.avgPct,
-      });
-      return { ...s, position: posMap[s.id] || '—', teacherComment, headComment };
-    });
-    const subjectStats = subjects.map(sub => {
-      const scores = students.map(st => scoreMatrix[st.id]?.[sub.id]?.tot).filter(v => v != null);
-      const total = scores.reduce((a, b) => a + b, 0);
-      const avg = scores.length ? +(total / scores.length).toFixed(2) : 0;
-      const max = scores.length ? Math.max(...scores) : 0;
-      const uniqueSorted = [...new Set(scores)].sort((a, b) => b - a);
-      const second = uniqueSorted[1] ?? null;
-      return {
-        ...sub,
-        totalScore: total,
-        studentCount: scores.length,
-        average: avg,
-        topStudents: students.filter(st => scoreMatrix[st.id]?.[sub.id]?.tot === max && max > 0).map(st => `${st.name} (${max})`),
-        secondStudents: second != null ? students.filter(st => scoreMatrix[st.id]?.[sub.id]?.tot === second).map(st => `${st.name} (${second})`) : [],
-      };
-    });
-    const grandTotalAvgs = +subjectStats.reduce((a, b) => a + b.average, 0).toFixed(2);
-    const classScoreAvg  = subjects.length ? +(grandTotalAvgs / subjects.length).toFixed(2) : 0;
-    const best = sorted[0] || null;
-    return sendJson(res, 200, {
-      academic, examType, subjMax, subjects, students: rankedStudents, scoreMatrix, subjectStats,
-      stats: {
-        activeStudents: students.length,
-        grandTotalSubjectScoreAverages: grandTotalAvgs,
-        classScoreAverage: classScoreAvg,
-        bestStudent: best ? { name: best.name, grandTotal: `${best.grandTotal} / ${best.maxPossible}`, average: best.avgPct } : null,
-      },
-    });
+  // Class teachers get the same broadsheet (read-only apart from their own
+  // comments) for the classes they are class teacher of — nobody else's.
+  if (req.method === 'GET' && url.pathname === '/api/teacher/broadsheet') {
+    const user = requireUser(req, res, 'teacher');
+    if (!user) return;
+    const classCode = cleanText(url.searchParams.get('classCode')).toUpperCase();
+    const examType = cleanText(url.searchParams.get('examType'));
+    const classArmId = Number(url.searchParams.get('classArmId')) || null;
+    if (!classCode || !validateExamType(examType)) return sendJson(res, 400, { error: 'Class and exam type are required' });
+    if (!isClassTeacherOf(user.id, classCode)) return sendJson(res, 403, { error: 'You are not the class teacher for this class' });
+    if (!activeAcademic()) return sendJson(res, 400, { error: 'No active academic term' });
+    return sendJson(res, 200, broadsheetPayload(classCode, examType, classArmId));
   }
 
   if (req.method === 'GET' && url.pathname === '/api/active-term') {
@@ -6767,6 +8865,93 @@ async function handleApi(req, res, url) {
     if (existing) return sendJson(res, 409, { error: 'This session/term combination already exists' });
     const result = run('INSERT INTO academic_terms (session_label, term_label, is_active) VALUES (?, ?, 0)', sessionLabel, termLabel);
     return sendJson(res, 200, { ok: true, id: result.lastInsertRowid });
+  }
+
+  // Combines create-if-needed + activate into one step, for the Session/Term
+  // dropdown picker (no more free-text session/term entry).
+  if (req.method === 'POST' && url.pathname === '/api/admin/academic-sessions/set-current') {
+    const admin = requireUser(req, res, 'admin');
+    if (!admin) return;
+    const body = await readJson(req);
+    const sessionLabel = cleanText(body.sessionLabel);
+    const termLabel = cleanText(body.termLabel);
+    if (!sessionLabel || !termLabel) return sendJson(res, 400, { error: 'Session and term are required' });
+    if (!/^\d{4}\/\d{4}$/.test(sessionLabel)) return sendJson(res, 400, { error: 'Session must be in the form 2026/2027' });
+    if (!termSetup.termNames().includes(termLabel)) return sendJson(res, 400, { error: `Term must be one of: ${termSetup.termNames().join(', ')}` });
+    let row = one('SELECT id FROM academic_terms WHERE session_label = ? AND term_label = ?', sessionLabel, termLabel);
+    if (!row) {
+      const result = run('INSERT INTO academic_terms (session_label, term_label, is_active) VALUES (?, ?, 0)', sessionLabel, termLabel);
+      row = { id: result.lastInsertRowid };
+    }
+    run('UPDATE academic_terms SET is_active = 0');
+    run('UPDATE academic_terms SET is_active = 1 WHERE id = ?', row.id);
+    termSetup.ensureSession(sessionLabel);
+    termSetup.applySessionAllocations(sessionLabel);
+    return sendJson(res, 200, { ok: true, id: row.id });
+  }
+
+  const termDatesMatch = url.pathname.match(/^\/api\/admin\/academic-sessions\/(\d+)\/dates$/);
+  if (req.method === 'PUT' && termDatesMatch) {
+    const admin = requireUser(req, res, 'admin');
+    if (!admin) return;
+    const id = Number(termDatesMatch[1]);
+    const term = one('SELECT id FROM academic_terms WHERE id = ?', id);
+    if (!term) return sendJson(res, 404, { error: 'Session not found' });
+    const body = await readJson(req);
+    const startDate = cleanText(body.startDate);
+    const endDate = cleanText(body.endDate);
+    const dateRe = /^\d{4}-\d{2}-\d{2}$/;
+    if (!dateRe.test(startDate) || !dateRe.test(endDate)) {
+      return sendJson(res, 400, { error: 'Start and end date are required' });
+    }
+    if (endDate < startDate) return sendJson(res, 400, { error: 'End date must be after start date' });
+    run('UPDATE academic_terms SET start_date = ?, end_date = ? WHERE id = ?', startDate, endDate, id);
+    seedHolidaysForRange(id, startDate, endDate);
+    const holidays = all('SELECT id, holiday_date AS date, label FROM term_holidays WHERE academic_id = ? ORDER BY holiday_date', id);
+    return sendJson(res, 200, { ok: true, startDate, endDate, schoolDays: computeSchoolDays(id), holidays });
+  }
+
+  const termHolidaysMatch = url.pathname.match(/^\/api\/admin\/academic-sessions\/(\d+)\/holidays$/);
+  if (req.method === 'GET' && termHolidaysMatch) {
+    const admin = requireUser(req, res, 'admin');
+    if (!admin) return;
+    const id = Number(termHolidaysMatch[1]);
+    const term = one('SELECT id, start_date AS startDate, end_date AS endDate FROM academic_terms WHERE id = ?', id);
+    if (!term) return sendJson(res, 404, { error: 'Session not found' });
+    const holidays = all('SELECT id, holiday_date AS date, label FROM term_holidays WHERE academic_id = ? ORDER BY holiday_date', id);
+    return sendJson(res, 200, { startDate: term.startDate, endDate: term.endDate, schoolDays: computeSchoolDays(id), holidays });
+  }
+  if (req.method === 'POST' && termHolidaysMatch) {
+    const admin = requireUser(req, res, 'admin');
+    if (!admin) return;
+    const id = Number(termHolidaysMatch[1]);
+    const term = one('SELECT id, start_date AS startDate, end_date AS endDate FROM academic_terms WHERE id = ?', id);
+    if (!term) return sendJson(res, 404, { error: 'Session not found' });
+    const body = await readJson(req);
+    const date = cleanText(body.date);
+    const label = cleanText(body.label) || 'Holiday';
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return sendJson(res, 400, { error: 'A valid date is required' });
+    if (term.startDate && (date < term.startDate || date > term.endDate)) {
+      return sendJson(res, 400, { error: 'Date must fall within the term\'s start and end date' });
+    }
+    try {
+      run('INSERT INTO term_holidays (academic_id, holiday_date, label) VALUES (?, ?, ?)', id, date, label);
+    } catch (err) {
+      return sendJson(res, 409, { error: 'That date is already marked as a holiday' });
+    }
+    const holidays = all('SELECT id, holiday_date AS date, label FROM term_holidays WHERE academic_id = ? ORDER BY holiday_date', id);
+    return sendJson(res, 200, { ok: true, schoolDays: computeSchoolDays(id), holidays });
+  }
+
+  const deleteHolidayMatch = url.pathname.match(/^\/api\/admin\/academic-sessions\/(\d+)\/holidays\/(\d+)$/);
+  if (req.method === 'DELETE' && deleteHolidayMatch) {
+    const admin = requireUser(req, res, 'admin');
+    if (!admin) return;
+    const id = Number(deleteHolidayMatch[1]);
+    const holidayId = Number(deleteHolidayMatch[2]);
+    run('DELETE FROM term_holidays WHERE id = ? AND academic_id = ?', holidayId, id);
+    const holidays = all('SELECT id, holiday_date AS date, label FROM term_holidays WHERE academic_id = ? ORDER BY holiday_date', id);
+    return sendJson(res, 200, { ok: true, schoolDays: computeSchoolDays(id), holidays });
   }
 
   const activateSessionMatch = url.pathname.match(/^\/api\/admin\/academic-sessions\/(\d+)\/activate$/);
@@ -6812,7 +8997,7 @@ async function handleApi(req, res, url) {
     const settings = {};
     SYS_KEYS.forEach(k => { settings[k] = valueFromMeta(k, ''); });
     // defaults for empty fields
-    if (!settings.school_name)    settings.school_name    = 'Little Scholars';
+    if (!settings.school_name)    settings.school_name    = "Unique Children's School";
     if (!settings.head_staff_title) settings.head_staff_title = 'Head of School';
     if (!settings.student_term)   settings.student_term   = 'student';
     if (!settings.reg_prefix)     settings.reg_prefix     = 'LS/{ADMISSION_YEAR}/';
@@ -6857,1566 +9042,6 @@ async function handleApi(req, res, url) {
     });
     return sendJson(res, 200, { ok: true });
   }
-
-  // ── FEES / BURSARY (Finance MVP) ──
-  // Invoice list — powers Invoice List and Class Invoice History (same
-  // endpoint, filtered by classCode/academicId).
-  if (req.method === 'GET' && url.pathname === '/api/admin/fees/invoices') {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const classCode = cleanText(url.searchParams.get('classCode')).toUpperCase();
-    const academicIdParam = url.searchParams.get('academicId');
-    const statusFilter = cleanText(url.searchParams.get('status') || 'all').toLowerCase();
-    const search = cleanText(url.searchParams.get('search')).toLowerCase();
-    const studentId = cleanText(url.searchParams.get('studentId')).toUpperCase();
-
-    let sql = `SELECT fi.id, fi.student_id AS studentId, st.name AS studentName, st.parent_email AS parentEmail,
-                      fi.academic_id AS academicId, fi.class_code AS classCode, c.label AS classLabel,
-                      fi.fee_type AS feeType, fi.description, fi.amount, fi.due_date AS dueDate,
-                      fi.created_by AS createdBy, fi.created_at AS createdAt
-               FROM fee_invoices fi
-               JOIN students st ON st.id = fi.student_id
-               JOIN classes c ON c.code = fi.class_code
-               WHERE 1=1`;
-    const params = [];
-    if (classCode) { sql += ' AND fi.class_code = ?'; params.push(classCode); }
-    if (academicIdParam) { sql += ' AND fi.academic_id = ?'; params.push(Number(academicIdParam)); }
-    if (studentId) { sql += ' AND fi.student_id = ?'; params.push(studentId); }
-    sql += ' ORDER BY fi.created_at DESC';
-
-    let invoices = all(sql, ...params).map(decorateInvoice);
-    if (statusFilter && statusFilter !== 'all') {
-      invoices = invoices.filter(inv => (statusFilter === 'overdue' ? inv.overdue : inv.status === statusFilter));
-    }
-    if (search) {
-      invoices = invoices.filter(inv =>
-        inv.studentName.toLowerCase().includes(search) ||
-        inv.studentId.toLowerCase().includes(search) ||
-        (inv.feeType || '').toLowerCase().includes(search) ||
-        (inv.description || '').toLowerCase().includes(search)
-      );
-    }
-    const summary = invoices.reduce((acc, inv) => {
-      acc.count += 1;
-      acc.totalInvoiced = round2(acc.totalInvoiced + inv.amount);
-      acc.totalPaid = round2(acc.totalPaid + inv.paid);
-      acc.totalBalance = round2(acc.totalBalance + inv.balance);
-      return acc;
-    }, { count: 0, totalInvoiced: 0, totalPaid: 0, totalBalance: 0 });
-
-    return sendJson(res, 200, { invoices, summary });
-  }
-
-  // Create an invoice for one/many students, or a whole class in one call.
-  if (req.method === 'POST' && url.pathname === '/api/admin/fees/invoices') {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const body = await readJson(req);
-    const feeType = cleanText(body.feeType);
-    const description = cleanText(body.description);
-    const dueDate = cleanText(body.dueDate);
-    const classCode = cleanText(body.classCode).toUpperCase();
-    const explicitIds = Array.isArray(body.studentIds)
-      ? body.studentIds.map(id => cleanText(id).toUpperCase()).filter(Boolean)
-      : (body.studentId ? [cleanText(body.studentId).toUpperCase()] : []);
-
-    if (!feeType) return sendJson(res, 400, { error: 'Fee type is required' });
-    let amount;
-    try {
-      amount = validateFeeAmount(body.amount);
-    } catch (err) {
-      return sendJson(res, 400, { error: err.message });
-    }
-
-    let targetStudentIds = explicitIds;
-    if (!targetStudentIds.length && classCode) {
-      targetStudentIds = all('SELECT id FROM students WHERE class_code = ?', classCode).map(r => r.id);
-    }
-    if (!targetStudentIds.length) {
-      return sendJson(res, 400, { error: 'Select at least one student, or a whole class, to invoice' });
-    }
-
-    let academicId = Number(body.academicId) || null;
-    if (academicId) {
-      if (!one('SELECT id FROM academic_terms WHERE id = ?', academicId)) {
-        return sendJson(res, 400, { error: 'Academic term not found' });
-      }
-    } else {
-      const active = one('SELECT id FROM academic_terms WHERE is_active = 1');
-      academicId = active ? active.id : null;
-    }
-    if (!academicId) return sendJson(res, 400, { error: 'No active academic term is configured' });
-
-    const validStudents = all(
-      `SELECT id, class_code AS classCode FROM students WHERE id IN (${targetStudentIds.map(() => '?').join(',')})`,
-      ...targetStudentIds
-    );
-    if (!validStudents.length) return sendJson(res, 400, { error: 'No matching students found' });
-
-    const createdAt = new Date().toISOString();
-    const createdIds = validStudents.map(student => {
-      const result = run(
-        `INSERT INTO fee_invoices (student_id, academic_id, class_code, fee_type, description, amount, due_date, created_by, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        student.id, academicId, student.classCode, feeType, description || null, amount, dueDate || null, user.id, createdAt
-      );
-      return Number(result.lastInsertRowid);
-    });
-
-    return sendJson(res, 200, { ok: true, count: createdIds.length, invoices: createdIds.map(feeInvoiceById) });
-  }
-
-  const feeInvoiceMatch = url.pathname.match(/^\/api\/admin\/fees\/invoices\/(\d+)$/);
-  if (req.method === 'GET' && feeInvoiceMatch) {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const invoice = feeInvoiceById(feeInvoiceMatch[1]);
-    if (!invoice) return sendJson(res, 404, { error: 'Invoice not found' });
-    return sendJson(res, 200, { invoice });
-  }
-
-  // Record a payment (successful/pending/failed) against an invoice.
-  const feePaymentMatch = url.pathname.match(/^\/api\/admin\/fees\/invoices\/(\d+)\/payments$/);
-  if (req.method === 'POST' && feePaymentMatch) {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const invoiceId = Number(feePaymentMatch[1]);
-    if (!one('SELECT id FROM fee_invoices WHERE id = ?', invoiceId)) {
-      return sendJson(res, 404, { error: 'Invoice not found' });
-    }
-    const body = await readJson(req);
-    const method = cleanText(body.method);
-    if (!method) return sendJson(res, 400, { error: 'Payment method is required' });
-    let amount;
-    try {
-      amount = validateFeeAmount(body.amount);
-    } catch (err) {
-      return sendJson(res, 400, { error: err.message });
-    }
-    const status = FEE_PAYMENT_STATUSES.includes(body.status) ? body.status : 'successful';
-    const reference = cleanText(body.reference) || null;
-    const note = cleanText(body.note) || null;
-
-    run(
-      `INSERT INTO fee_payments (invoice_id, amount, method, reference, status, note, recorded_by, recorded_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      invoiceId, amount, method, reference, status, note, user.id, new Date().toISOString()
-    );
-    return sendJson(res, 200, { ok: true, invoice: feeInvoiceById(invoiceId) });
-  }
-
-  // Flip a payment's status — used to approve/reject a pending proof (Review
-  // Payment Proofs) or reconcile a payment found by reference (Verify
-  // Payment Status).
-  const feePaymentStatusMatch = url.pathname.match(/^\/api\/admin\/fees\/payments\/(\d+)\/status$/);
-  if (req.method === 'POST' && feePaymentStatusMatch) {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const paymentId = Number(feePaymentStatusMatch[1]);
-    const payment = one('SELECT id, invoice_id AS invoiceId FROM fee_payments WHERE id = ?', paymentId);
-    if (!payment) return sendJson(res, 404, { error: 'Payment not found' });
-    const body = await readJson(req);
-    const status = cleanText(body.status);
-    if (!FEE_PAYMENT_STATUSES.includes(status)) return sendJson(res, 400, { error: 'Invalid status' });
-    run('UPDATE fee_payments SET status = ? WHERE id = ?', status, paymentId);
-    return sendJson(res, 200, { ok: true, invoice: feeInvoiceById(payment.invoiceId) });
-  }
-
-  // Payments log — powers Successful Payments, All Payment Attempts, the
-  // Review Payment Proofs queue (status=pending), and Verify Payment Status
-  // (reference lookup).
-  if (req.method === 'GET' && url.pathname === '/api/admin/fees/payments') {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const from = cleanText(url.searchParams.get('from'));
-    const to = cleanText(url.searchParams.get('to'));
-    const statusFilter = cleanText(url.searchParams.get('status') || 'all').toLowerCase();
-    const method = cleanText(url.searchParams.get('method'));
-    const search = cleanText(url.searchParams.get('search')).toLowerCase();
-    const reference = cleanText(url.searchParams.get('reference')).toLowerCase();
-
-    let sql = `SELECT fp.id, fp.invoice_id AS invoiceId, fp.amount, fp.method, fp.reference, fp.status, fp.note,
-                      fp.recorded_by AS recordedBy, fp.recorded_at AS recordedAt,
-                      fi.fee_type AS feeType, fi.description, fi.class_code AS classCode, c.label AS classLabel,
-                      st.id AS studentId, st.name AS studentName, u.name AS recordedByName
-               FROM fee_payments fp
-               JOIN fee_invoices fi ON fi.id = fp.invoice_id
-               JOIN students st ON st.id = fi.student_id
-               JOIN classes c ON c.code = fi.class_code
-               LEFT JOIN users u ON u.id = fp.recorded_by
-               WHERE 1=1`;
-    const params = [];
-    if (from) { sql += ' AND date(fp.recorded_at) >= date(?)'; params.push(from); }
-    if (to) { sql += ' AND date(fp.recorded_at) <= date(?)'; params.push(to); }
-    if (method) { sql += ' AND fp.method = ?'; params.push(method); }
-    sql += ' ORDER BY fp.recorded_at DESC';
-
-    let rows = all(sql, ...params).map(r => ({ ...r, amount: round2(r.amount) }));
-    if (statusFilter && statusFilter !== 'all') rows = rows.filter(r => r.status === statusFilter);
-    if (search) {
-      rows = rows.filter(r =>
-        r.studentName.toLowerCase().includes(search) ||
-        r.studentId.toLowerCase().includes(search) ||
-        (r.reference || '').toLowerCase().includes(search)
-      );
-    }
-    if (reference) rows = rows.filter(r => (r.reference || '').toLowerCase().includes(reference));
-
-    const total = round2(rows.filter(r => r.status === 'successful').reduce((sum, r) => sum + r.amount, 0));
-    return sendJson(res, 200, { payments: rows, total });
-  }
-
-  // Full fee history for one student, or every student sharing a parent
-  // email ("family").
-  if (req.method === 'GET' && url.pathname === '/api/admin/fees/history') {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const studentId = cleanText(url.searchParams.get('studentId')).toUpperCase();
-    const parentEmail = cleanText(url.searchParams.get('parentEmail')).toLowerCase();
-    if (!studentId && !parentEmail) return sendJson(res, 400, { error: 'studentId or parentEmail is required' });
-
-    const students = studentId
-      ? all('SELECT id, name, class_code AS classCode, parent_email AS parentEmail FROM students WHERE id = ?', studentId)
-      : all('SELECT id, name, class_code AS classCode, parent_email AS parentEmail FROM students WHERE lower(parent_email) = ?', parentEmail);
-    if (!students.length) return sendJson(res, 404, { error: 'No matching student(s) found' });
-
-    const studentDetails = students.map(student => {
-      const invoices = all(
-        `SELECT id, fee_type AS feeType, description, amount, due_date AS dueDate,
-                academic_id AS academicId, class_code AS classCode, created_at AS createdAt
-         FROM fee_invoices WHERE student_id = ? ORDER BY created_at DESC`,
-        student.id
-      ).map(row => decorateInvoice({ ...row, studentId: student.id, studentName: student.name }));
-      const totals = invoices.reduce((acc, inv) => {
-        acc.invoiced = round2(acc.invoiced + inv.amount);
-        acc.paid = round2(acc.paid + inv.paid);
-        acc.balance = round2(acc.balance + inv.balance);
-        return acc;
-      }, { invoiced: 0, paid: 0, balance: 0 });
-      return { ...student, invoices, totals };
-    });
-
-    const totals = studentDetails.reduce((acc, s) => {
-      acc.invoiced = round2(acc.invoiced + s.totals.invoiced);
-      acc.paid = round2(acc.paid + s.totals.paid);
-      acc.balance = round2(acc.balance + s.totals.balance);
-      return acc;
-    }, { invoiced: 0, paid: 0, balance: 0 });
-
-    return sendJson(res, 200, { students: studentDetails, totals });
-  }
-
-  // Families list (students grouped by parent email) for Family Fees History.
-  if (req.method === 'GET' && url.pathname === '/api/admin/fees/families') {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const students = all(
-      `SELECT id, name, class_code AS classCode, parent_email AS parentEmail
-       FROM students WHERE parent_email IS NOT NULL AND parent_email <> '' ORDER BY parent_email`
-    );
-    const families = new Map();
-    students.forEach(student => {
-      const key = student.parentEmail.toLowerCase();
-      if (!families.has(key)) families.set(key, { parentEmail: student.parentEmail, students: [] });
-      families.get(key).students.push(student);
-    });
-    const rows = [...families.values()].map(family => {
-      let invoiced = 0, paid = 0, balance = 0;
-      family.students.forEach(student => {
-        all('SELECT id, amount FROM fee_invoices WHERE student_id = ?', student.id).forEach(inv => {
-          const p = invoicePaidAmount(inv.id);
-          invoiced = round2(invoiced + inv.amount);
-          paid = round2(paid + p);
-          balance = round2(balance + (inv.amount - p));
-        });
-      });
-      return { ...family, studentCount: family.students.length, totals: { invoiced, paid, balance } };
-    });
-    return sendJson(res, 200, { families: rows });
-  }
-
-  // Debtors report — students with an outstanding balance.
-  if (req.method === 'GET' && url.pathname === '/api/admin/fees/debtors') {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const classCode = cleanText(url.searchParams.get('classCode')).toUpperCase();
-    const academicIdParam = url.searchParams.get('academicId');
-
-    let sql = `SELECT fi.id, fi.student_id AS studentId, st.name AS studentName, fi.class_code AS classCode,
-                      c.label AS classLabel, fi.amount, fi.due_date AS dueDate
-               FROM fee_invoices fi
-               JOIN students st ON st.id = fi.student_id
-               JOIN classes c ON c.code = fi.class_code
-               WHERE 1=1`;
-    const params = [];
-    if (classCode) { sql += ' AND fi.class_code = ?'; params.push(classCode); }
-    if (academicIdParam) { sql += ' AND fi.academic_id = ?'; params.push(Number(academicIdParam)); }
-
-    const invoices = all(sql, ...params).map(decorateInvoice).filter(inv => inv.balance > 0);
-    const byStudent = new Map();
-    invoices.forEach(inv => {
-      if (!byStudent.has(inv.studentId)) {
-        byStudent.set(inv.studentId, {
-          studentId: inv.studentId, studentName: inv.studentName, classCode: inv.classCode, classLabel: inv.classLabel,
-          invoiceCount: 0, totalInvoiced: 0, totalPaid: 0, balance: 0, dueDate: null, overdue: false,
-        });
-      }
-      const row = byStudent.get(inv.studentId);
-      row.invoiceCount += 1;
-      row.totalInvoiced = round2(row.totalInvoiced + inv.amount);
-      row.totalPaid = round2(row.totalPaid + inv.paid);
-      row.balance = round2(row.balance + inv.balance);
-      if (inv.overdue) row.overdue = true;
-      if (inv.dueDate && (!row.dueDate || inv.dueDate < row.dueDate)) row.dueDate = inv.dueDate;
-    });
-    const debtors = [...byStudent.values()].sort((a, b) => b.balance - a.balance);
-    const summary = debtors.reduce((acc, d) => {
-      acc.count += 1;
-      acc.totalBalance = round2(acc.totalBalance + d.balance);
-      return acc;
-    }, { count: 0, totalBalance: 0 });
-
-    return sendJson(res, 200, { debtors, summary });
-  }
-
-  // ── FINANCE: HRM/PAYROLL + INCOME & EXPENSES (feature/finance-payroll-expenses) ──
-  // Self-contained route block (own tables, own helpers) so it merges cleanly
-  // alongside sibling finance branches (Fees/Bursary, Store & Accounting).
-
-  if (req.method === 'GET' && url.pathname === '/api/admin/payroll/rates') {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const rates = all(
-      `SELECT u.id AS staffId, u.name, u.role, u.teacher_type AS teacherType,
-              COALESCE(r.base_salary, 0) AS baseSalary,
-              COALESCE(r.allowances, 0) AS allowances,
-              COALESCE(r.deductions, 0) AS deductions
-       FROM users u
-       LEFT JOIN staff_pay_rates r ON r.staff_id = u.id
-       WHERE u.role IN ('teacher','admin')
-       ORDER BY u.role DESC, u.name`
-    );
-    return sendJson(res, 200, { rates });
-  }
-
-  if (req.method === 'POST' && url.pathname === '/api/admin/payroll/rates') {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const body = await readJson(req);
-    const staffId = cleanText(body.staffId).toUpperCase();
-    const staff = one("SELECT id FROM users WHERE id = ? AND role IN ('teacher','admin')", staffId);
-    if (!staff) return sendJson(res, 400, { error: 'Staff member not found' });
-    const baseSalary = parseMoney(body.baseSalary);
-    const allowances = parseMoney(body.allowances);
-    const deductions = parseMoney(body.deductions);
-    if (baseSalary === null || allowances === null || deductions === null) {
-      return sendJson(res, 400, { error: 'Base salary, allowances, and deductions must be non-negative numbers' });
-    }
-    run(
-      `INSERT INTO staff_pay_rates (staff_id, base_salary, allowances, deductions, updated_at)
-       VALUES (?, ?, ?, ?, ?)
-       ON CONFLICT(staff_id) DO UPDATE SET base_salary = excluded.base_salary, allowances = excluded.allowances, deductions = excluded.deductions, updated_at = excluded.updated_at`,
-      staffId, baseSalary, allowances, deductions, new Date().toISOString()
-    );
-    return sendJson(res, 200, { ok: true });
-  }
-
-  if (req.method === 'GET' && url.pathname === '/api/admin/payroll/salaries') {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const period = cleanText(url.searchParams.get('period')) || periodString(new Date());
-    const salaries = all(
-      `SELECT s.id, s.staff_id AS staffId, u.name, u.role, u.teacher_type AS teacherType,
-              s.period, s.base_salary AS baseSalary, s.allowances, s.deductions,
-              s.net_salary AS netSalary, s.status, s.paid_at AS paidAt, s.created_at AS createdAt
-       FROM staff_salaries s
-       JOIN users u ON u.id = s.staff_id
-       WHERE s.period = ?
-       ORDER BY u.role DESC, u.name`,
-      period
-    );
-    return sendJson(res, 200, { period, salaries });
-  }
-
-  if (req.method === 'POST' && url.pathname === '/api/admin/payroll/salaries/generate') {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const body = await readJson(req);
-    const period = cleanText(body.period);
-    if (!/^\d{4}-\d{2}$/.test(period)) {
-      return sendJson(res, 400, { error: 'A valid period (YYYY-MM) is required' });
-    }
-    const entries = Array.isArray(body.entries) ? body.entries : [];
-    if (!entries.length) return sendJson(res, 400, { error: 'At least one staff entry is required' });
-
-    const now = new Date().toISOString();
-    let processed = 0;
-    for (const entry of entries) {
-      const staffId = cleanText(entry.staffId).toUpperCase();
-      const staff = one("SELECT id FROM users WHERE id = ? AND role IN ('teacher','admin')", staffId);
-      if (!staff) continue;
-      const baseSalary = parseMoney(entry.baseSalary) ?? 0;
-      const allowances = parseMoney(entry.allowances) ?? 0;
-      const deductions = parseMoney(entry.deductions) ?? 0;
-      const netSalary = baseSalary + allowances - deductions;
-      const existing = one('SELECT id, status FROM staff_salaries WHERE staff_id = ? AND period = ?', staffId, period);
-      if (existing && existing.status === 'paid') continue; // never overwrite a paid record
-      if (existing) {
-        run(
-          `UPDATE staff_salaries SET base_salary = ?, allowances = ?, deductions = ?, net_salary = ?, created_by = ?, created_at = ?
-           WHERE id = ?`,
-          baseSalary, allowances, deductions, netSalary, user.id, now, existing.id
-        );
-      } else {
-        run(
-          `INSERT INTO staff_salaries (staff_id, period, base_salary, allowances, deductions, net_salary, status, created_by, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
-          staffId, period, baseSalary, allowances, deductions, netSalary, user.id, now
-        );
-      }
-      processed += 1;
-    }
-    const salaries = all(
-      `SELECT s.id, s.staff_id AS staffId, u.name, s.period, s.base_salary AS baseSalary, s.allowances, s.deductions,
-              s.net_salary AS netSalary, s.status, s.paid_at AS paidAt
-       FROM staff_salaries s JOIN users u ON u.id = s.staff_id
-       WHERE s.period = ? ORDER BY u.name`,
-      period
-    );
-    return sendJson(res, 200, { ok: true, processed, period, salaries });
-  }
-
-  const salaryPayMatch = url.pathname.match(/^\/api\/admin\/payroll\/salaries\/(\d+)\/pay$/);
-  if (req.method === 'POST' && salaryPayMatch) {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const record = one('SELECT * FROM staff_salaries WHERE id = ?', Number(salaryPayMatch[1]));
-    if (!record) return sendJson(res, 404, { error: 'Salary record not found' });
-    if (record.status === 'paid') return sendJson(res, 400, { error: 'This salary has already been marked paid' });
-    run('UPDATE staff_salaries SET status = ?, paid_at = ? WHERE id = ?', 'paid', new Date().toISOString(), record.id);
-    return sendJson(res, 200, { ok: true });
-  }
-
-  if (req.method === 'GET' && url.pathname === '/api/admin/payroll/loans') {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const loans = all(
-      `SELECT l.id, l.staff_id AS staffId, u.name, l.loan_type AS loanType, l.amount, l.reason,
-              l.monthly_deduction AS monthlyDeduction, l.repayment_status AS repaymentStatus,
-              l.issued_at AS issuedAt
-       FROM staff_loans l
-       JOIN users u ON u.id = l.staff_id
-       ORDER BY l.issued_at DESC`
-    );
-    return sendJson(res, 200, { loans });
-  }
-
-  if (req.method === 'POST' && url.pathname === '/api/admin/payroll/loans') {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const body = await readJson(req);
-    const staffId = cleanText(body.staffId).toUpperCase();
-    const staff = one("SELECT id FROM users WHERE id = ? AND role IN ('teacher','admin')", staffId);
-    if (!staff) return sendJson(res, 400, { error: 'Staff member not found' });
-    const loanType = body.loanType === 'advance' ? 'advance' : 'loan';
-    const amount = parseMoney(body.amount);
-    if (amount === null || amount <= 0) return sendJson(res, 400, { error: 'A positive amount is required' });
-    const monthlyDeduction = parseMoney(body.monthlyDeduction) ?? 0;
-    const reason = cleanText(body.reason);
-    const inserted = run(
-      `INSERT INTO staff_loans (staff_id, loan_type, amount, reason, monthly_deduction, repayment_status, issued_at, created_by)
-       VALUES (?, ?, ?, ?, ?, 'outstanding', ?, ?)`,
-      staffId, loanType, amount, reason, monthlyDeduction, new Date().toISOString(), user.id
-    );
-    return sendJson(res, 200, { ok: true, id: Number(inserted.lastInsertRowid) });
-  }
-
-  const loanStatusMatch = url.pathname.match(/^\/api\/admin\/payroll\/loans\/(\d+)\/status$/);
-  if (req.method === 'POST' && loanStatusMatch) {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const loan = one('SELECT id FROM staff_loans WHERE id = ?', Number(loanStatusMatch[1]));
-    if (!loan) return sendJson(res, 404, { error: 'Loan record not found' });
-    const body = await readJson(req);
-    const status = cleanText(body.status);
-    if (!['outstanding', 'repaying', 'repaid'].includes(status)) {
-      return sendJson(res, 400, { error: 'Invalid repayment status' });
-    }
-    run('UPDATE staff_loans SET repayment_status = ? WHERE id = ?', status, loan.id);
-    return sendJson(res, 200, { ok: true });
-  }
-
-  if (req.method === 'GET' && url.pathname === '/api/admin/finance/expense-requests') {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const requests = all(
-      `SELECT r.id, r.title, r.category, r.amount, r.reason, r.status,
-              r.requested_by AS requestedBy, ru.name AS requestedByName,
-              r.approved_by AS approvedBy, au.name AS approvedByName,
-              r.approved_at AS approvedAt, r.requested_at AS requestedAt
-       FROM expense_requests r
-       JOIN users ru ON ru.id = r.requested_by
-       LEFT JOIN users au ON au.id = r.approved_by
-       ORDER BY r.requested_at DESC`
-    );
-    return sendJson(res, 200, { requests });
-  }
-
-  if (req.method === 'POST' && url.pathname === '/api/admin/finance/expense-requests') {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const body = await readJson(req);
-    const title = cleanText(body.title);
-    const amount = parseMoney(body.amount);
-    if (!title || amount === null || amount <= 0) {
-      return sendJson(res, 400, { error: 'Title and a positive amount are required' });
-    }
-    const category = cleanText(body.category) || 'General';
-    const reason = cleanText(body.reason);
-    const inserted = run(
-      `INSERT INTO expense_requests (title, category, amount, reason, requested_by, status, requested_at)
-       VALUES (?, ?, ?, ?, ?, 'pending', ?)`,
-      title, category, amount, reason, user.id, new Date().toISOString()
-    );
-    return sendJson(res, 200, { ok: true, id: Number(inserted.lastInsertRowid) });
-  }
-
-  const requestDecisionMatch = url.pathname.match(/^\/api\/admin\/finance\/expense-requests\/(\d+)\/decision$/);
-  if (req.method === 'POST' && requestDecisionMatch) {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const request = one('SELECT * FROM expense_requests WHERE id = ?', Number(requestDecisionMatch[1]));
-    if (!request) return sendJson(res, 404, { error: 'Expense request not found' });
-    const body = await readJson(req);
-    const action = cleanText(body.action);
-    const now = new Date().toISOString();
-    if (action === 'approve') {
-      if (request.status !== 'pending') return sendJson(res, 400, { error: 'Only pending requests can be approved' });
-      run('UPDATE expense_requests SET status = ?, approved_by = ?, approved_at = ? WHERE id = ?', 'approved', user.id, now, request.id);
-    } else if (action === 'reject') {
-      if (request.status !== 'pending') return sendJson(res, 400, { error: 'Only pending requests can be rejected' });
-      run('UPDATE expense_requests SET status = ?, approved_by = ?, approved_at = ? WHERE id = ?', 'rejected', user.id, now, request.id);
-    } else if (action === 'dispense') {
-      if (request.status !== 'approved') return sendJson(res, 400, { error: 'Only approved requests can be dispensed' });
-      run('UPDATE expense_requests SET status = ? WHERE id = ?', 'dispensed', request.id);
-      run(
-        `INSERT INTO expenses (category, description, amount, expense_date, request_id, recorded_by, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        request.category || 'General', request.title, request.amount, now.slice(0, 10), request.id, user.id, now
-      );
-    } else {
-      return sendJson(res, 400, { error: 'Action must be approve, reject, or dispense' });
-    }
-    return sendJson(res, 200, { ok: true });
-  }
-
-  if (req.method === 'GET' && url.pathname === '/api/admin/finance/expenses') {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const expenses = all(
-      `SELECT e.id, e.category, e.description, e.amount, e.expense_date AS expenseDate,
-              e.request_id AS requestId, e.recorded_by AS recordedBy, u.name AS recordedByName,
-              e.created_at AS createdAt
-       FROM expenses e
-       JOIN users u ON u.id = e.recorded_by
-       ORDER BY e.expense_date DESC, e.id DESC`
-    );
-    return sendJson(res, 200, { expenses });
-  }
-
-  if (req.method === 'POST' && url.pathname === '/api/admin/finance/expenses') {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const body = await readJson(req);
-    const category = cleanText(body.category);
-    const amount = parseMoney(body.amount);
-    const expenseDate = cleanText(body.date) || new Date().toISOString().slice(0, 10);
-    if (!category || amount === null || amount <= 0) {
-      return sendJson(res, 400, { error: 'Category and a positive amount are required' });
-    }
-    const inserted = run(
-      `INSERT INTO expenses (category, description, amount, expense_date, recorded_by, created_at)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-      category, cleanText(body.description), amount, expenseDate, user.id, new Date().toISOString()
-    );
-    return sendJson(res, 200, { ok: true, id: Number(inserted.lastInsertRowid) });
-  }
-
-  if (req.method === 'GET' && url.pathname === '/api/admin/finance/income') {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const income = all(
-      `SELECT i.id, i.category, i.description, i.amount, i.income_date AS incomeDate,
-              i.recorded_by AS recordedBy, u.name AS recordedByName, i.created_at AS createdAt
-       FROM income_entries i
-       JOIN users u ON u.id = i.recorded_by
-       ORDER BY i.income_date DESC, i.id DESC`
-    );
-    return sendJson(res, 200, { income });
-  }
-
-  if (req.method === 'POST' && url.pathname === '/api/admin/finance/income') {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const body = await readJson(req);
-    const category = cleanText(body.category);
-    const amount = parseMoney(body.amount);
-    const incomeDate = cleanText(body.date) || new Date().toISOString().slice(0, 10);
-    if (!category || amount === null || amount <= 0) {
-      return sendJson(res, 400, { error: 'Category and a positive amount are required' });
-    }
-    const inserted = run(
-      `INSERT INTO income_entries (category, description, amount, income_date, recorded_by, created_at)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-      category, cleanText(body.description), amount, incomeDate, user.id, new Date().toISOString()
-    );
-    return sendJson(res, 200, { ok: true, id: Number(inserted.lastInsertRowid) });
-  }
-
-  if (req.method === 'GET' && url.pathname === '/api/admin/finance/analytics') {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const expenses = all('SELECT category, amount, expense_date AS date FROM expenses');
-    const income = all('SELECT category, amount, income_date AS date FROM income_entries');
-
-    const sum = rows => rows.reduce((total, r) => total + Number(r.amount || 0), 0);
-    const byCategory = rows => {
-      const map = new Map();
-      rows.forEach(r => map.set(r.category, (map.get(r.category) || 0) + Number(r.amount || 0)));
-      return [...map.entries()]
-        .map(([category, amount]) => ({ category, amount, count: rows.filter(r => r.category === category).length }))
-        .sort((a, b) => b.amount - a.amount);
-    };
-    const byMonth = () => {
-      const map = new Map();
-      const bump = (rows, key) => rows.forEach(r => {
-        const month = String(r.date || '').slice(0, 7);
-        if (!month) return;
-        if (!map.has(month)) map.set(month, { month, income: 0, expenses: 0 });
-        map.get(month)[key] += Number(r.amount || 0);
-      });
-      bump(income, 'income');
-      bump(expenses, 'expenses');
-      return [...map.values()]
-        .map(row => ({ ...row, net: row.income - row.expenses }))
-        .sort((a, b) => a.month.localeCompare(b.month));
-    };
-
-    const totalIncome = sum(income);
-    const totalExpenses = sum(expenses);
-
-    const todayStr = new Date().toISOString().slice(0, 10);
-    const since30 = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
-    const onOrAfter = (rows, dateStr) => rows.filter(r => String(r.date || '').slice(0, 10) >= dateStr);
-    const onDate = (rows, dateStr) => rows.filter(r => String(r.date || '').slice(0, 10) === dateStr);
-
-    return sendJson(res, 200, {
-      totalIncome,
-      totalExpenses,
-      net: totalIncome - totalExpenses,
-      incomeCount: income.length,
-      expenseCount: expenses.length,
-      expensesByCategory: byCategory(expenses),
-      incomeByCategory: byCategory(income),
-      monthlyTrend: byMonth(),
-      today: { income: sum(onDate(income, todayStr)), expenses: sum(onDate(expenses, todayStr)) },
-      last30Days: { income: sum(onOrAfter(income, since30)), expenses: sum(onOrAfter(expenses, since30)) },
-    });
-  }
-
-  // ── FINANCE: STORE & INVENTORY ────────────────────────────────────────
-  function storeProductRowMap(row) {
-    return {
-      id: row.id,
-      name: row.name,
-      sku: row.sku,
-      categoryId: row.category_id,
-      categoryName: row.categoryName || null,
-      price: row.price,
-      cost: row.cost,
-      unit: row.unit,
-      stockQty: row.stock_qty,
-      reorderLevel: row.reorder_level,
-      isActive: !!row.is_active,
-      lowStock: row.stock_qty <= row.reorder_level,
-      createdAt: row.created_at,
-    };
-  }
-  function fetchStoreProducts() {
-    return all(
-      `SELECT p.*, c.name AS categoryName FROM store_products p
-       LEFT JOIN store_categories c ON c.id = p.category_id ORDER BY p.name`
-    ).map(storeProductRowMap);
-  }
-  function fetchStoreProduct(id) {
-    const row = one(
-      `SELECT p.*, c.name AS categoryName FROM store_products p
-       LEFT JOIN store_categories c ON c.id = p.category_id WHERE p.id = ?`,
-      id
-    );
-    return row ? storeProductRowMap(row) : null;
-  }
-  function nextStoreOrderNo() {
-    const count = one('SELECT COUNT(*) AS c FROM store_orders').c;
-    return `ORD-${String(count + 1).padStart(4, '0')}`;
-  }
-  function fetchStoreOrders() {
-    return all(
-      `SELECT o.*, (SELECT COUNT(*) FROM store_order_items i WHERE i.order_id = o.id) AS itemCount
-       FROM store_orders o ORDER BY o.created_at DESC`
-    ).map(o => ({
-      id: o.id,
-      orderNo: o.order_no,
-      channel: o.channel,
-      customerName: o.customer_name,
-      status: o.status,
-      subtotal: o.subtotal,
-      discount: o.discount,
-      total: o.total,
-      paymentMethod: o.payment_method,
-      createdBy: o.created_by,
-      createdAt: o.created_at,
-      itemCount: o.itemCount,
-    }));
-  }
-
-  if (req.method === 'GET' && url.pathname === '/api/admin/store/categories') {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const categories = all(
-      `SELECT c.id, c.name, c.description,
-              (SELECT COUNT(*) FROM store_products p WHERE p.category_id = c.id) AS productCount
-       FROM store_categories c ORDER BY c.name`
-    );
-    return sendJson(res, 200, { categories });
-  }
-
-  if (req.method === 'POST' && url.pathname === '/api/admin/store/categories') {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const body = await readJson(req);
-    const name = cleanText(body.name);
-    if (!name) return sendJson(res, 400, { error: 'Category name is required' });
-    try {
-      run('INSERT INTO store_categories (name, description) VALUES (?, ?)', name, cleanText(body.description) || null);
-    } catch (err) {
-      if (String(err.message).includes('UNIQUE')) return sendJson(res, 409, { error: 'A category with that name already exists' });
-      throw err;
-    }
-    return sendJson(res, 201, { ok: true });
-  }
-
-  const storeCategoryMatch = url.pathname.match(/^\/api\/admin\/store\/categories\/(\d+)$/);
-  if (req.method === 'PUT' && storeCategoryMatch) {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const body = await readJson(req);
-    const name = cleanText(body.name);
-    if (!name) return sendJson(res, 400, { error: 'Category name is required' });
-    run('UPDATE store_categories SET name = ?, description = ? WHERE id = ?', name, cleanText(body.description) || null, Number(storeCategoryMatch[1]));
-    return sendJson(res, 200, { ok: true });
-  }
-  if (req.method === 'DELETE' && storeCategoryMatch) {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    run('DELETE FROM store_categories WHERE id = ?', Number(storeCategoryMatch[1]));
-    return sendJson(res, 200, { ok: true });
-  }
-
-  if (req.method === 'GET' && url.pathname === '/api/admin/store/products') {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    return sendJson(res, 200, { products: fetchStoreProducts() });
-  }
-
-  if (req.method === 'POST' && url.pathname === '/api/admin/store/products') {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const body = await readJson(req);
-    const name = cleanText(body.name);
-    if (!name) return sendJson(res, 400, { error: 'Product name is required' });
-    try {
-      const result = run(
-        `INSERT INTO store_products (name, sku, category_id, price, cost, unit, stock_qty, reorder_level, is_active, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        name,
-        cleanText(body.sku) || null,
-        body.categoryId ? Number(body.categoryId) : null,
-        Number(body.price) || 0,
-        Number(body.cost) || 0,
-        cleanText(body.unit) || 'piece',
-        Number(body.stockQty) || 0,
-        Number(body.reorderLevel) || 0,
-        body.isActive === false ? 0 : 1,
-        new Date().toISOString()
-      );
-      return sendJson(res, 201, { ok: true, product: fetchStoreProduct(Number(result.lastInsertRowid)) });
-    } catch (err) {
-      if (String(err.message).includes('UNIQUE')) return sendJson(res, 409, { error: 'A product with that SKU already exists' });
-      throw err;
-    }
-  }
-
-  const storeProductMatch = url.pathname.match(/^\/api\/admin\/store\/products\/(\d+)$/);
-  if (req.method === 'PUT' && storeProductMatch) {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const id = Number(storeProductMatch[1]);
-    if (!fetchStoreProduct(id)) return sendJson(res, 404, { error: 'Product not found' });
-    const body = await readJson(req);
-    const name = cleanText(body.name);
-    if (!name) return sendJson(res, 400, { error: 'Product name is required' });
-    try {
-      run(
-        `UPDATE store_products SET name = ?, sku = ?, category_id = ?, price = ?, cost = ?, unit = ?, reorder_level = ?, is_active = ? WHERE id = ?`,
-        name,
-        cleanText(body.sku) || null,
-        body.categoryId ? Number(body.categoryId) : null,
-        Number(body.price) || 0,
-        Number(body.cost) || 0,
-        cleanText(body.unit) || 'piece',
-        Number(body.reorderLevel) || 0,
-        body.isActive === false ? 0 : 1,
-        id
-      );
-    } catch (err) {
-      if (String(err.message).includes('UNIQUE')) return sendJson(res, 409, { error: 'A product with that SKU already exists' });
-      throw err;
-    }
-    return sendJson(res, 200, { ok: true, product: fetchStoreProduct(id) });
-  }
-  if (req.method === 'DELETE' && storeProductMatch) {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    run('DELETE FROM store_products WHERE id = ?', Number(storeProductMatch[1]));
-    return sendJson(res, 200, { ok: true });
-  }
-
-  const stockAdjustMatch = url.pathname.match(/^\/api\/admin\/store\/products\/(\d+)\/stock-adjust$/);
-  if (req.method === 'POST' && stockAdjustMatch) {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const id = Number(stockAdjustMatch[1]);
-    const product = one('SELECT * FROM store_products WHERE id = ?', id);
-    if (!product) return sendJson(res, 404, { error: 'Product not found' });
-    const body = await readJson(req);
-    const delta = Number(body.delta);
-    const reason = cleanText(body.reason) || 'Manual adjustment';
-    if (!Number.isFinite(delta) || delta === 0) return sendJson(res, 400, { error: 'A non-zero adjustment quantity is required' });
-    const newQty = product.stock_qty + delta;
-    if (newQty < 0) return sendJson(res, 400, { error: 'Adjustment would result in negative stock' });
-    db.exec('BEGIN');
-    try {
-      run('UPDATE store_products SET stock_qty = ? WHERE id = ?', newQty, id);
-      run(
-        'INSERT INTO store_stock_movements (product_id, change_qty, reason, created_by, created_at) VALUES (?, ?, ?, ?, ?)',
-        id, delta, reason, user.id, new Date().toISOString()
-      );
-      db.exec('COMMIT');
-    } catch (err) {
-      db.exec('ROLLBACK');
-      throw err;
-    }
-    return sendJson(res, 200, { ok: true, product: fetchStoreProduct(id) });
-  }
-
-  if (req.method === 'GET' && url.pathname === '/api/admin/store/stock-movements') {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const movements = all(
-      `SELECT m.id, m.product_id AS productId, p.name AS productName, m.change_qty AS changeQty,
-              m.reason, m.created_by AS createdBy, m.created_at AS createdAt
-       FROM store_stock_movements m JOIN store_products p ON p.id = m.product_id
-       ORDER BY m.created_at DESC LIMIT 200`
-    );
-    return sendJson(res, 200, { movements });
-  }
-
-  if (req.method === 'GET' && url.pathname === '/api/admin/store/orders') {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    return sendJson(res, 200, { orders: fetchStoreOrders() });
-  }
-
-  const storeOrderDetailMatch = url.pathname.match(/^\/api\/admin\/store\/orders\/(\d+)$/);
-  if (req.method === 'GET' && storeOrderDetailMatch) {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const id = Number(storeOrderDetailMatch[1]);
-    const order = one('SELECT * FROM store_orders WHERE id = ?', id);
-    if (!order) return sendJson(res, 404, { error: 'Order not found' });
-    const items = all(
-      `SELECT id, product_id AS productId, product_name AS productName, unit_price AS unitPrice, qty, line_total AS lineTotal
-       FROM store_order_items WHERE order_id = ?`,
-      id
-    );
-    return sendJson(res, 200, {
-      order: {
-        id: order.id, orderNo: order.order_no, channel: order.channel, customerName: order.customer_name,
-        status: order.status, subtotal: order.subtotal, discount: order.discount, total: order.total,
-        paymentMethod: order.payment_method, createdBy: order.created_by, createdAt: order.created_at,
-      },
-      items,
-    });
-  }
-
-  if (req.method === 'POST' && url.pathname === '/api/admin/store/orders') {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const body = await readJson(req);
-    const items = Array.isArray(body.items) ? body.items : [];
-    if (!items.length) return sendJson(res, 400, { error: 'At least one order item is required' });
-
-    const resolved = [];
-    for (const item of items) {
-      const productId = Number(item.productId);
-      const qty = Number(item.qty);
-      if (!productId || !Number.isFinite(qty) || qty <= 0) {
-        return sendJson(res, 400, { error: 'Each item needs a valid product and quantity' });
-      }
-      const product = one('SELECT * FROM store_products WHERE id = ?', productId);
-      if (!product) return sendJson(res, 400, { error: `Product #${productId} not found` });
-      if (product.stock_qty < qty) {
-        return sendJson(res, 400, { error: `Not enough stock for "${product.name}" (have ${product.stock_qty}, need ${qty})` });
-      }
-      resolved.push({ product, qty });
-    }
-
-    const subtotal = resolved.reduce((sum, r) => sum + r.product.price * r.qty, 0);
-    const discount = Math.max(0, Number(body.discount) || 0);
-    const total = Math.max(0, subtotal - discount);
-    const orderNo = nextStoreOrderNo();
-    const now = new Date().toISOString();
-
-    db.exec('BEGIN');
-    try {
-      const orderResult = run(
-        `INSERT INTO store_orders (order_no, channel, customer_name, status, subtotal, discount, total, payment_method, created_by, created_at)
-         VALUES (?, ?, ?, 'completed', ?, ?, ?, ?, ?, ?)`,
-        orderNo,
-        cleanText(body.channel) || 'pos',
-        cleanText(body.customerName) || 'Walk-in Customer',
-        subtotal,
-        discount,
-        total,
-        cleanText(body.paymentMethod) || 'cash',
-        user.id,
-        now
-      );
-      const orderId = Number(orderResult.lastInsertRowid);
-      resolved.forEach(({ product, qty }) => {
-        run(
-          `INSERT INTO store_order_items (order_id, product_id, product_name, unit_price, qty, line_total) VALUES (?, ?, ?, ?, ?, ?)`,
-          orderId, product.id, product.name, product.price, qty, product.price * qty
-        );
-        run('UPDATE store_products SET stock_qty = stock_qty - ? WHERE id = ?', qty, product.id);
-        run(
-          'INSERT INTO store_stock_movements (product_id, change_qty, reason, created_by, created_at) VALUES (?, ?, ?, ?, ?)',
-          product.id, -qty, `Sale ${orderNo}`, user.id, now
-        );
-      });
-      db.exec('COMMIT');
-      return sendJson(res, 201, { ok: true, orderId, orderNo });
-    } catch (err) {
-      db.exec('ROLLBACK');
-      throw err;
-    }
-  }
-
-  if (req.method === 'GET' && url.pathname === '/api/admin/store/requisitions') {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const requisitions = all(
-      `SELECT r.id, r.item_description AS itemDescription, r.quantity, r.department, r.reason, r.status,
-              r.requested_by AS requestedBy, u.name AS requestedByName, r.created_at AS createdAt,
-              r.decided_by AS decidedBy, r.decided_at AS decidedAt
-       FROM store_requisitions r LEFT JOIN users u ON u.id = r.requested_by
-       ORDER BY r.created_at DESC`
-    );
-    return sendJson(res, 200, { requisitions });
-  }
-
-  if (req.method === 'POST' && url.pathname === '/api/admin/store/requisitions') {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const body = await readJson(req);
-    const itemDescription = cleanText(body.itemDescription);
-    const quantity = Number(body.quantity);
-    if (!itemDescription || !Number.isFinite(quantity) || quantity <= 0) {
-      return sendJson(res, 400, { error: 'Item description and a positive quantity are required' });
-    }
-    run(
-      `INSERT INTO store_requisitions (item_description, quantity, department, reason, status, requested_by, created_at)
-       VALUES (?, ?, ?, ?, 'pending', ?, ?)`,
-      itemDescription, quantity, cleanText(body.department) || null, cleanText(body.reason) || null, user.id, new Date().toISOString()
-    );
-    return sendJson(res, 201, { ok: true });
-  }
-
-  const storeRequisitionMatch = url.pathname.match(/^\/api\/admin\/store\/requisitions\/(\d+)$/);
-  if (req.method === 'PUT' && storeRequisitionMatch) {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const status = cleanText((await readJson(req)).status);
-    if (!['pending', 'approved', 'rejected', 'fulfilled'].includes(status)) {
-      return sendJson(res, 400, { error: 'Invalid status' });
-    }
-    run(
-      'UPDATE store_requisitions SET status = ?, decided_by = ?, decided_at = ? WHERE id = ?',
-      status, user.id, new Date().toISOString(), Number(storeRequisitionMatch[1])
-    );
-    return sendJson(res, 200, { ok: true });
-  }
-
-  if (req.method === 'GET' && url.pathname === '/api/admin/store/settings') {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    return sendJson(res, 200, {
-      storeName: valueFromMeta('store_name', 'Little Scholars Store'),
-      currency: valueFromMeta('store_currency', 'NGN'),
-      lowStockThreshold: Number(valueFromMeta('store_low_stock_threshold', '10')),
-      taxRate: Number(valueFromMeta('store_tax_rate', '0')),
-      contactEmail: valueFromMeta('store_contact_email', ''),
-    });
-  }
-  if (req.method === 'PUT' && url.pathname === '/api/admin/store/settings') {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const body = await readJson(req);
-    setMeta('store_name', cleanText(body.storeName) || 'Little Scholars Store');
-    setMeta('store_currency', cleanText(body.currency) || 'NGN');
-    setMeta('store_low_stock_threshold', String(Number(body.lowStockThreshold) || 0));
-    setMeta('store_tax_rate', String(Number(body.taxRate) || 0));
-    setMeta('store_contact_email', cleanText(body.contactEmail));
-    return sendJson(res, 200, { ok: true });
-  }
-
-  if (req.method === 'GET' && url.pathname === '/api/admin/store/banners') {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const banners = all(
-      `SELECT id, title, subtitle, image_url AS imageUrl, link_url AS linkUrl, sort_order AS sortOrder,
-              is_active AS isActive, created_at AS createdAt FROM store_banners ORDER BY sort_order, id`
-    ).map(b => ({ ...b, isActive: !!b.isActive }));
-    return sendJson(res, 200, { banners });
-  }
-  if (req.method === 'POST' && url.pathname === '/api/admin/store/banners') {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const body = await readJson(req);
-    const title = cleanText(body.title);
-    if (!title) return sendJson(res, 400, { error: 'Banner title is required' });
-    run(
-      `INSERT INTO store_banners (title, subtitle, image_url, link_url, sort_order, is_active, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      title, cleanText(body.subtitle) || null, cleanText(body.imageUrl) || null, cleanText(body.linkUrl) || null,
-      Number(body.sortOrder) || 0, body.isActive === false ? 0 : 1, new Date().toISOString()
-    );
-    return sendJson(res, 201, { ok: true });
-  }
-  const storeBannerMatch = url.pathname.match(/^\/api\/admin\/store\/banners\/(\d+)$/);
-  if (req.method === 'PUT' && storeBannerMatch) {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const body = await readJson(req);
-    const title = cleanText(body.title);
-    if (!title) return sendJson(res, 400, { error: 'Banner title is required' });
-    run(
-      `UPDATE store_banners SET title = ?, subtitle = ?, image_url = ?, link_url = ?, sort_order = ?, is_active = ? WHERE id = ?`,
-      title, cleanText(body.subtitle) || null, cleanText(body.imageUrl) || null, cleanText(body.linkUrl) || null,
-      Number(body.sortOrder) || 0, body.isActive === false ? 0 : 1, Number(storeBannerMatch[1])
-    );
-    return sendJson(res, 200, { ok: true });
-  }
-  if (req.method === 'DELETE' && storeBannerMatch) {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    run('DELETE FROM store_banners WHERE id = ?', Number(storeBannerMatch[1]));
-    return sendJson(res, 200, { ok: true });
-  }
-
-  if (req.method === 'GET' && url.pathname === '/api/admin/store/homepage-sections') {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const sections = all(
-      `SELECT id, title, section_type AS sectionType, content, sort_order AS sortOrder,
-              is_active AS isActive, created_at AS createdAt FROM store_homepage_sections ORDER BY sort_order, id`
-    ).map(s => ({ ...s, isActive: !!s.isActive }));
-    return sendJson(res, 200, { sections });
-  }
-  if (req.method === 'POST' && url.pathname === '/api/admin/store/homepage-sections') {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const body = await readJson(req);
-    const title = cleanText(body.title);
-    if (!title) return sendJson(res, 400, { error: 'Section title is required' });
-    run(
-      `INSERT INTO store_homepage_sections (title, section_type, content, sort_order, is_active, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
-      title, cleanText(body.sectionType) || 'custom', cleanText(body.content) || null,
-      Number(body.sortOrder) || 0, body.isActive === false ? 0 : 1, new Date().toISOString()
-    );
-    return sendJson(res, 201, { ok: true });
-  }
-  const storeSectionMatch = url.pathname.match(/^\/api\/admin\/store\/homepage-sections\/(\d+)$/);
-  if (req.method === 'PUT' && storeSectionMatch) {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const body = await readJson(req);
-    const title = cleanText(body.title);
-    if (!title) return sendJson(res, 400, { error: 'Section title is required' });
-    run(
-      `UPDATE store_homepage_sections SET title = ?, section_type = ?, content = ?, sort_order = ?, is_active = ? WHERE id = ?`,
-      title, cleanText(body.sectionType) || 'custom', cleanText(body.content) || null,
-      Number(body.sortOrder) || 0, body.isActive === false ? 0 : 1, Number(storeSectionMatch[1])
-    );
-    return sendJson(res, 200, { ok: true });
-  }
-  if (req.method === 'DELETE' && storeSectionMatch) {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    run('DELETE FROM store_homepage_sections WHERE id = ?', Number(storeSectionMatch[1]));
-    return sendJson(res, 200, { ok: true });
-  }
-
-  if (req.method === 'GET' && url.pathname === '/api/admin/store/storefront') {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const products = fetchStoreProducts().filter(p => p.isActive);
-    const banners = all(
-      `SELECT id, title, subtitle, image_url AS imageUrl, link_url AS linkUrl FROM store_banners WHERE is_active = 1 ORDER BY sort_order, id`
-    );
-    const sections = all(
-      `SELECT id, title, section_type AS sectionType, content FROM store_homepage_sections WHERE is_active = 1 ORDER BY sort_order, id`
-    );
-    const categories = all('SELECT id, name FROM store_categories ORDER BY name');
-    return sendJson(res, 200, {
-      storeName: valueFromMeta('store_name', 'Little Scholars Store'),
-      currency: valueFromMeta('store_currency', 'NGN'),
-      banners,
-      sections,
-      categories,
-      products,
-    });
-  }
-
-  // ── FINANCE: ACCOUNTING ───────────────────────────────────────────────
-  function fetchAcctAccounts() {
-    return all('SELECT id, code, name, type, normal_balance AS normalBalance, is_active AS isActive FROM acct_accounts ORDER BY code')
-      .map(a => ({ ...a, isActive: !!a.isActive }));
-  }
-  function nextJournalEntryNo() {
-    const count = one('SELECT COUNT(*) AS c FROM acct_journal_entries').c;
-    return `JE-${String(count + 1).padStart(4, '0')}`;
-  }
-
-  if (req.method === 'GET' && url.pathname === '/api/admin/acct/accounts') {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    return sendJson(res, 200, { accounts: fetchAcctAccounts() });
-  }
-  if (req.method === 'POST' && url.pathname === '/api/admin/acct/accounts') {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const body = await readJson(req);
-    const code = cleanText(body.code);
-    const name = cleanText(body.name);
-    const type = cleanText(body.type);
-    const normalBalance = cleanText(body.normalBalance);
-    if (!code || !name) return sendJson(res, 400, { error: 'Account code and name are required' });
-    if (!['asset', 'liability', 'equity', 'income', 'expense'].includes(type)) {
-      return sendJson(res, 400, { error: 'Account type is invalid' });
-    }
-    if (!['debit', 'credit'].includes(normalBalance)) {
-      return sendJson(res, 400, { error: 'Normal balance must be debit or credit' });
-    }
-    try {
-      run(
-        'INSERT INTO acct_accounts (code, name, type, normal_balance, is_active) VALUES (?, ?, ?, ?, ?)',
-        code, name, type, normalBalance, body.isActive === false ? 0 : 1
-      );
-    } catch (err) {
-      if (String(err.message).includes('UNIQUE')) return sendJson(res, 409, { error: 'An account with that code already exists' });
-      throw err;
-    }
-    return sendJson(res, 201, { ok: true });
-  }
-  const acctAccountMatch = url.pathname.match(/^\/api\/admin\/acct\/accounts\/(\d+)$/);
-  if (req.method === 'PUT' && acctAccountMatch) {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const body = await readJson(req);
-    const name = cleanText(body.name);
-    if (!name) return sendJson(res, 400, { error: 'Account name is required' });
-    run(
-      'UPDATE acct_accounts SET name = ?, is_active = ? WHERE id = ?',
-      name, body.isActive === false ? 0 : 1, Number(acctAccountMatch[1])
-    );
-    return sendJson(res, 200, { ok: true });
-  }
-  if (req.method === 'DELETE' && acctAccountMatch) {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const id = Number(acctAccountMatch[1]);
-    const used = one('SELECT COUNT(*) AS c FROM acct_journal_lines WHERE account_id = ?', id).c;
-    if (used > 0) return sendJson(res, 400, { error: 'This account has journal entries posted to it and cannot be deleted' });
-    run('DELETE FROM acct_accounts WHERE id = ?', id);
-    return sendJson(res, 200, { ok: true });
-  }
-
-  if (req.method === 'GET' && url.pathname === '/api/admin/acct/journal-entries') {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const entries = all(
-      `SELECT je.id, je.entry_no AS entryNo, je.entry_date AS entryDate, je.memo, je.created_by AS createdBy, je.created_at AS createdAt
-       FROM acct_journal_entries je ORDER BY je.entry_date DESC, je.id DESC`
-    );
-    const lines = all(
-      `SELECT jl.id, jl.entry_id AS entryId, jl.account_id AS accountId, a.code AS accountCode, a.name AS accountName,
-              jl.debit, jl.credit, jl.description
-       FROM acct_journal_lines jl JOIN acct_accounts a ON a.id = jl.account_id`
-    );
-    const withLines = entries.map(e => ({
-      ...e,
-      lines: lines.filter(l => l.entryId === e.id),
-      totalDebit: lines.filter(l => l.entryId === e.id).reduce((s, l) => s + l.debit, 0),
-    }));
-    return sendJson(res, 200, { entries: withLines });
-  }
-
-  if (req.method === 'POST' && url.pathname === '/api/admin/acct/journal-entries') {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const body = await readJson(req);
-    const entryDate = cleanText(body.date) || new Date().toISOString().slice(0, 10);
-    const memo = cleanText(body.memo);
-    const lines = Array.isArray(body.lines) ? body.lines : [];
-    if (lines.length < 2) return sendJson(res, 400, { error: 'A journal entry needs at least two lines' });
-
-    let totalDebit = 0;
-    let totalCredit = 0;
-    const cleanLines = [];
-    for (const line of lines) {
-      const accountId = Number(line.accountId);
-      const debit = Number(line.debit) || 0;
-      const credit = Number(line.credit) || 0;
-      if (!accountId) return sendJson(res, 400, { error: 'Every line needs an account' });
-      if (debit < 0 || credit < 0) return sendJson(res, 400, { error: 'Amounts cannot be negative' });
-      if ((debit > 0) === (credit > 0)) return sendJson(res, 400, { error: 'Each line must have either a debit or a credit amount (not both, not neither)' });
-      if (!one('SELECT id FROM acct_accounts WHERE id = ?', accountId)) return sendJson(res, 400, { error: `Account #${accountId} not found` });
-      totalDebit += debit;
-      totalCredit += credit;
-      cleanLines.push({ accountId, debit, credit, description: cleanText(line.description) });
-    }
-    if (Math.abs(totalDebit - totalCredit) > 0.01) {
-      return sendJson(res, 400, { error: `Entry is not balanced: total debit ${totalDebit.toFixed(2)} vs total credit ${totalCredit.toFixed(2)}` });
-    }
-
-    const entryNo = nextJournalEntryNo();
-    const now = new Date().toISOString();
-    db.exec('BEGIN');
-    try {
-      const result = run(
-        'INSERT INTO acct_journal_entries (entry_no, entry_date, memo, created_by, created_at) VALUES (?, ?, ?, ?, ?)',
-        entryNo, entryDate, memo, user.id, now
-      );
-      const entryId = Number(result.lastInsertRowid);
-      cleanLines.forEach(l => run(
-        'INSERT INTO acct_journal_lines (entry_id, account_id, debit, credit, description) VALUES (?, ?, ?, ?, ?)',
-        entryId, l.accountId, l.debit, l.credit, l.description
-      ));
-      db.exec('COMMIT');
-      return sendJson(res, 201, { ok: true, entryId, entryNo });
-    } catch (err) {
-      db.exec('ROLLBACK');
-      throw err;
-    }
-  }
-
-  const acctEntryMatch = url.pathname.match(/^\/api\/admin\/acct\/journal-entries\/(\d+)$/);
-  if (req.method === 'DELETE' && acctEntryMatch) {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    run('DELETE FROM acct_journal_entries WHERE id = ?', Number(acctEntryMatch[1]));
-    return sendJson(res, 200, { ok: true });
-  }
-
-  if (req.method === 'GET' && url.pathname === '/api/admin/acct/ledger') {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const accountId = Number(url.searchParams.get('accountId'));
-    if (!accountId) return sendJson(res, 400, { error: 'accountId is required' });
-    const account = one('SELECT id, code, name, type, normal_balance AS normalBalance FROM acct_accounts WHERE id = ?', accountId);
-    if (!account) return sendJson(res, 404, { error: 'Account not found' });
-    const lines = all(
-      `SELECT jl.id, je.entry_no AS entryNo, je.entry_date AS entryDate, je.memo AS entryMemo, jl.debit, jl.credit, jl.description
-       FROM acct_journal_lines jl JOIN acct_journal_entries je ON je.id = jl.entry_id
-       WHERE jl.account_id = ? ORDER BY je.entry_date, je.id, jl.id`,
-      accountId
-    );
-    let balance = 0;
-    const rows = lines.map(l => {
-      balance += account.normalBalance === 'debit' ? (l.debit - l.credit) : (l.credit - l.debit);
-      return { ...l, runningBalance: balance };
-    });
-    return sendJson(res, 200, { account, lines: rows, closingBalance: balance });
-  }
-
-  if (req.method === 'GET' && url.pathname === '/api/admin/acct/trial-balance') {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    let totalDebit = 0;
-    let totalCredit = 0;
-    const rows = fetchAcctAccounts().map(a => {
-      const sums = one('SELECT COALESCE(SUM(debit),0) AS d, COALESCE(SUM(credit),0) AS c FROM acct_journal_lines WHERE account_id = ?', a.id);
-      totalDebit += sums.d;
-      totalCredit += sums.c;
-      return { ...a, totalDebit: sums.d, totalCredit: sums.c };
-    });
-    return sendJson(res, 200, { accounts: rows, totalDebit, totalCredit, balanced: Math.abs(totalDebit - totalCredit) < 0.01 });
-  }
-
-  if (req.method === 'GET' && url.pathname === '/api/admin/acct/financial-reports') {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const rows = all(
-      `SELECT a.type, COALESCE(SUM(jl.debit),0) AS totalDebit, COALESCE(SUM(jl.credit),0) AS totalCredit
-       FROM acct_accounts a LEFT JOIN acct_journal_lines jl ON jl.account_id = a.id GROUP BY a.type`
-    );
-    const byType = {};
-    rows.forEach(r => { byType[r.type] = { totalDebit: r.totalDebit, totalCredit: r.totalCredit }; });
-    const g = t => byType[t] || { totalDebit: 0, totalCredit: 0 };
-    const totalIncome = g('income').totalCredit - g('income').totalDebit;
-    const totalExpense = g('expense').totalDebit - g('expense').totalCredit;
-    const totalAssets = g('asset').totalDebit - g('asset').totalCredit;
-    const totalLiabilities = g('liability').totalCredit - g('liability').totalDebit;
-    const totalEquity = g('equity').totalCredit - g('equity').totalDebit;
-    const hasData = one('SELECT COUNT(*) AS c FROM acct_journal_lines').c > 0;
-    return sendJson(res, 200, {
-      hasData,
-      totalIncome, totalExpense, netIncome: totalIncome - totalExpense,
-      totalAssets, totalLiabilities, totalEquity,
-    });
-  }
-
-  if (req.method === 'GET' && url.pathname === '/api/admin/acct/contacts') {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const contacts = all('SELECT id, name, type, email, phone, address, created_at AS createdAt FROM acct_contacts ORDER BY name');
-    return sendJson(res, 200, { contacts });
-  }
-  if (req.method === 'POST' && url.pathname === '/api/admin/acct/contacts') {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const body = await readJson(req);
-    const name = cleanText(body.name);
-    const type = cleanText(body.type) || 'vendor';
-    if (!name) return sendJson(res, 400, { error: 'Contact name is required' });
-    if (!['vendor', 'customer'].includes(type)) return sendJson(res, 400, { error: 'Contact type must be vendor or customer' });
-    run(
-      'INSERT INTO acct_contacts (name, type, email, phone, address, created_at) VALUES (?, ?, ?, ?, ?, ?)',
-      name, type, cleanText(body.email) || null, cleanText(body.phone) || null, cleanText(body.address) || null, new Date().toISOString()
-    );
-    return sendJson(res, 201, { ok: true });
-  }
-  const acctContactMatch = url.pathname.match(/^\/api\/admin\/acct\/contacts\/(\d+)$/);
-  if (req.method === 'PUT' && acctContactMatch) {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const body = await readJson(req);
-    const name = cleanText(body.name);
-    if (!name) return sendJson(res, 400, { error: 'Contact name is required' });
-    run(
-      'UPDATE acct_contacts SET name = ?, type = ?, email = ?, phone = ?, address = ? WHERE id = ?',
-      name, cleanText(body.type) || 'vendor', cleanText(body.email) || null, cleanText(body.phone) || null,
-      cleanText(body.address) || null, Number(acctContactMatch[1])
-    );
-    return sendJson(res, 200, { ok: true });
-  }
-  if (req.method === 'DELETE' && acctContactMatch) {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    run('DELETE FROM acct_contacts WHERE id = ?', Number(acctContactMatch[1]));
-    return sendJson(res, 200, { ok: true });
-  }
-
-  if (req.method === 'GET' && url.pathname === '/api/admin/acct/bills') {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const bills = all(
-      `SELECT b.id, b.contact_id AS contactId, c.name AS contactName, b.doc_no AS docNo, b.doc_type AS docType,
-              b.issue_date AS issueDate, b.due_date AS dueDate, b.amount, b.status, b.notes, b.created_at AS createdAt
-       FROM acct_bills b LEFT JOIN acct_contacts c ON c.id = b.contact_id ORDER BY b.issue_date DESC, b.id DESC`
-    );
-    return sendJson(res, 200, { bills });
-  }
-  if (req.method === 'POST' && url.pathname === '/api/admin/acct/bills') {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const body = await readJson(req);
-    const docType = cleanText(body.docType) || 'bill';
-    const issueDate = cleanText(body.issueDate) || new Date().toISOString().slice(0, 10);
-    const amount = Number(body.amount);
-    if (!Number.isFinite(amount) || amount <= 0) return sendJson(res, 400, { error: 'A positive amount is required' });
-    if (!['bill', 'invoice'].includes(docType)) return sendJson(res, 400, { error: 'Document type must be bill or invoice' });
-    run(
-      `INSERT INTO acct_bills (contact_id, doc_no, doc_type, issue_date, due_date, amount, status, notes, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      body.contactId ? Number(body.contactId) : null, cleanText(body.docNo) || null, docType, issueDate,
-      cleanText(body.dueDate) || null, amount, cleanText(body.status) || 'unpaid', cleanText(body.notes) || null, new Date().toISOString()
-    );
-    return sendJson(res, 201, { ok: true });
-  }
-  const acctBillMatch = url.pathname.match(/^\/api\/admin\/acct\/bills\/(\d+)$/);
-  if (req.method === 'PUT' && acctBillMatch) {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const body = await readJson(req);
-    const amount = Number(body.amount);
-    if (!Number.isFinite(amount) || amount <= 0) return sendJson(res, 400, { error: 'A positive amount is required' });
-    run(
-      `UPDATE acct_bills SET contact_id = ?, doc_no = ?, doc_type = ?, issue_date = ?, due_date = ?, amount = ?, status = ?, notes = ? WHERE id = ?`,
-      body.contactId ? Number(body.contactId) : null, cleanText(body.docNo) || null, cleanText(body.docType) || 'bill',
-      cleanText(body.issueDate), cleanText(body.dueDate) || null, amount, cleanText(body.status) || 'unpaid',
-      cleanText(body.notes) || null, Number(acctBillMatch[1])
-    );
-    return sendJson(res, 200, { ok: true });
-  }
-  if (req.method === 'DELETE' && acctBillMatch) {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    run('DELETE FROM acct_bills WHERE id = ?', Number(acctBillMatch[1]));
-    return sendJson(res, 200, { ok: true });
-  }
-
-  if (req.method === 'GET' && url.pathname === '/api/admin/acct/budgets') {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const budgets = all(
-      `SELECT b.id, b.account_id AS accountId, a.code AS accountCode, a.name AS accountName, a.normal_balance AS normalBalance,
-              b.period_label AS periodLabel, b.amount, b.notes
-       FROM acct_budgets b JOIN acct_accounts a ON a.id = b.account_id ORDER BY b.period_label, a.code`
-    ).map(b => {
-      const sums = one('SELECT COALESCE(SUM(debit),0) AS d, COALESCE(SUM(credit),0) AS c FROM acct_journal_lines WHERE account_id = ?', b.accountId);
-      const actual = b.normalBalance === 'debit' ? sums.d - sums.c : sums.c - sums.d;
-      return { ...b, actual, variance: b.amount - actual };
-    });
-    return sendJson(res, 200, { budgets });
-  }
-  if (req.method === 'POST' && url.pathname === '/api/admin/acct/budgets') {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const body = await readJson(req);
-    const accountId = Number(body.accountId);
-    const periodLabel = cleanText(body.periodLabel);
-    const amount = Number(body.amount);
-    if (!accountId || !periodLabel || !Number.isFinite(amount)) {
-      return sendJson(res, 400, { error: 'Account, period, and amount are required' });
-    }
-    run('INSERT INTO acct_budgets (account_id, period_label, amount, notes) VALUES (?, ?, ?, ?)', accountId, periodLabel, amount, cleanText(body.notes) || null);
-    return sendJson(res, 201, { ok: true });
-  }
-  const acctBudgetMatch = url.pathname.match(/^\/api\/admin\/acct\/budgets\/(\d+)$/);
-  if (req.method === 'PUT' && acctBudgetMatch) {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const body = await readJson(req);
-    const amount = Number(body.amount);
-    if (!Number.isFinite(amount)) return sendJson(res, 400, { error: 'A valid amount is required' });
-    run(
-      'UPDATE acct_budgets SET account_id = ?, period_label = ?, amount = ?, notes = ? WHERE id = ?',
-      Number(body.accountId), cleanText(body.periodLabel), amount, cleanText(body.notes) || null, Number(acctBudgetMatch[1])
-    );
-    return sendJson(res, 200, { ok: true });
-  }
-  if (req.method === 'DELETE' && acctBudgetMatch) {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    run('DELETE FROM acct_budgets WHERE id = ?', Number(acctBudgetMatch[1]));
-    return sendJson(res, 200, { ok: true });
-  }
-
-  if (req.method === 'GET' && url.pathname === '/api/admin/acct/bank-transactions') {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const transactions = all(
-      `SELECT id, txn_date AS txnDate, description, amount, txn_type AS txnType, reconciled, created_at AS createdAt
-       FROM acct_bank_transactions ORDER BY txn_date DESC, id DESC`
-    ).map(t => ({ ...t, reconciled: !!t.reconciled }));
-    return sendJson(res, 200, { transactions });
-  }
-  if (req.method === 'POST' && url.pathname === '/api/admin/acct/bank-transactions') {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const body = await readJson(req);
-    const amount = Number(body.amount);
-    const txnType = cleanText(body.txnType);
-    if (!Number.isFinite(amount) || amount <= 0) return sendJson(res, 400, { error: 'A positive amount is required' });
-    if (!['debit', 'credit'].includes(txnType)) return sendJson(res, 400, { error: 'Transaction type must be debit or credit' });
-    run(
-      `INSERT INTO acct_bank_transactions (txn_date, description, amount, txn_type, reconciled, created_at) VALUES (?, ?, ?, ?, 0, ?)`,
-      cleanText(body.txnDate) || new Date().toISOString().slice(0, 10), cleanText(body.description) || null, amount, txnType, new Date().toISOString()
-    );
-    return sendJson(res, 201, { ok: true });
-  }
-  const acctBankTxnMatch = url.pathname.match(/^\/api\/admin\/acct\/bank-transactions\/(\d+)$/);
-  if (req.method === 'PUT' && acctBankTxnMatch) {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const body = await readJson(req);
-    run(
-      'UPDATE acct_bank_transactions SET reconciled = ? WHERE id = ?',
-      body.reconciled ? 1 : 0, Number(acctBankTxnMatch[1])
-    );
-    return sendJson(res, 200, { ok: true });
-  }
-  if (req.method === 'DELETE' && acctBankTxnMatch) {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    run('DELETE FROM acct_bank_transactions WHERE id = ?', Number(acctBankTxnMatch[1]));
-    return sendJson(res, 200, { ok: true });
-  }
-
-  if (req.method === 'GET' && url.pathname === '/api/admin/acct/tax-records') {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const records = all(
-      `SELECT id, period_label AS periodLabel, tax_type AS taxType, amount_due AS amountDue, amount_paid AS amountPaid,
-              status, due_date AS dueDate, notes FROM acct_tax_records ORDER BY due_date DESC, id DESC`
-    );
-    return sendJson(res, 200, { records });
-  }
-  if (req.method === 'POST' && url.pathname === '/api/admin/acct/tax-records') {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const body = await readJson(req);
-    const periodLabel = cleanText(body.periodLabel);
-    const taxType = cleanText(body.taxType);
-    if (!periodLabel || !taxType) return sendJson(res, 400, { error: 'Period and tax type are required' });
-    run(
-      `INSERT INTO acct_tax_records (period_label, tax_type, amount_due, amount_paid, status, due_date, notes) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      periodLabel, taxType, Number(body.amountDue) || 0, Number(body.amountPaid) || 0,
-      cleanText(body.status) || 'pending', cleanText(body.dueDate) || null, cleanText(body.notes) || null
-    );
-    return sendJson(res, 201, { ok: true });
-  }
-  const acctTaxMatch = url.pathname.match(/^\/api\/admin\/acct\/tax-records\/(\d+)$/);
-  if (req.method === 'PUT' && acctTaxMatch) {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    const body = await readJson(req);
-    run(
-      `UPDATE acct_tax_records SET period_label = ?, tax_type = ?, amount_due = ?, amount_paid = ?, status = ?, due_date = ?, notes = ? WHERE id = ?`,
-      cleanText(body.periodLabel), cleanText(body.taxType), Number(body.amountDue) || 0, Number(body.amountPaid) || 0,
-      cleanText(body.status) || 'pending', cleanText(body.dueDate) || null, cleanText(body.notes) || null, Number(acctTaxMatch[1])
-    );
-    return sendJson(res, 200, { ok: true });
-  }
-  if (req.method === 'DELETE' && acctTaxMatch) {
-    const user = requireUser(req, res, 'admin');
-    if (!user) return;
-    run('DELETE FROM acct_tax_records WHERE id = ?', Number(acctTaxMatch[1]));
-    return sendJson(res, 200, { ok: true });
-  }
-  // ── END FINANCE: STORE & INVENTORY / ACCOUNTING ────────────────────────
 
 
   return sendJson(res, 404, { error: 'API route not found' });
@@ -8466,7 +9091,7 @@ function adminSetupPayload() {
   const students = all(
     `SELECT st.id, st.name, st.initials, st.gender, st.avg, st.att, st.class_code AS classCode,
             st.parent_email AS parentEmail, st.photo_path AS photoPath, u.active AS active,
-            st.class_arm_id AS classArmId, ca.name AS classArmName
+            st.class_arm_id AS classArmId, ca.name AS classArmName, st.reg_no AS regNo, st.family_id AS familyId
      FROM students st
      LEFT JOIN users u ON u.id = st.id
      LEFT JOIN class_arms ca ON ca.id = st.class_arm_id
@@ -8479,22 +9104,40 @@ function adminSetupPayload() {
      WHERE role = 'teacher'
      ORDER BY name`
   );
+  const profileSelect = Object.entries(STAFF_PROFILE_FIELDS).map(([key, col]) => `${col} AS ${key}`).join(', ');
   const staff = all(
-    `SELECT id, name, initials, role, teacher_type AS teacherType, active
+    `SELECT id, name, first_name AS firstName, initials, role, teacher_type AS teacherType, active, archived,
+            photo_path AS photoPath, COALESCE(password_unset, 0) AS passwordUnset, ${profileSelect}
      FROM users
-     WHERE role IN ('teacher', 'admin')
+     WHERE role IN ('teacher', 'admin', 'staff')
      ORDER BY role DESC, name`
-  ).map(row => ({
-    ...row,
-    roleLabel: row.role === 'admin'
-      ? 'Administrator'
-      : row.teacherType === 'subject_teacher'
-        ? 'Subject Teacher'
-        : 'Class Teacher',
-    department: row.role === 'admin' ? 'admin' : 'academic',
-    active: !!row.active,
-    status: row.active ? 'Active' : 'Deactivated',
-  }));
+  ).map(row => {
+    const staffType = row.staffType || (row.role === 'admin' ? 'admin' : row.role === 'teacher' ? 'teacher' : 'general_staff');
+    return {
+      ...row,
+      adminLevel: row.role === 'admin' ? adminLevel(row.id) : null,
+      staffType,
+      staffTypeLabel: STAFF_TYPES.find(([key]) => key === staffType)?.[1] || 'Staff',
+      // an accountant converted from a records-only entry has no password yet
+      canSignIn: row.role !== 'staff' && !row.passwordUnset,
+      roleLabel: row.designation || (row.role === 'admin' && staffType !== 'accountant'
+        ? 'Administrator'
+        : row.role === 'teacher'
+          ? (row.teacherType === 'subject_teacher' ? 'Subject Teacher' : 'Class Teacher')
+          : STAFF_TYPES.find(([key]) => key === staffType)?.[1] || 'Staff'),
+      department: row.department || (row.role === 'admin' && staffType !== 'accountant' ? 'admin' : row.role === 'teacher' ? 'academic' : ''),
+      active: !!row.active,
+      archived: !!row.archived,
+      employmentStatus: row.employmentStatus || 'Active',
+      status: row.active ? 'Active' : 'Deactivated',
+    };
+  });
+  const staffDesignationRows = all(
+    `SELECT d.id, d.name, (SELECT COUNT(*) FROM users u WHERE u.designation = d.name COLLATE NOCASE) AS staffCount
+     FROM staff_designations d ORDER BY d.name`
+  );
+  const staffDesignations = staffDesignationRows.map(row => row.name);
+  const staffTypes = STAFF_TYPES.map(([value, label]) => ({ value, label }));
   const assignments = all(
     `SELECT
        ta.id,
@@ -8509,6 +9152,7 @@ function adminSetupPayload() {
      JOIN users u ON u.id = ta.teacher_id
      JOIN classes c ON c.code = ta.class_code
      JOIN subjects s ON s.id = ta.subject_id
+     WHERE u.role = 'teacher'
      ORDER BY u.name, c.code, s.name`
   );
   const resultBatches = all(
@@ -8559,26 +9203,96 @@ function adminSetupPayload() {
   const settings = {
     headOfSchoolName: valueFromMeta('head_of_school_name', 'James Idoko Ajah'),
     headSignaturePath: valueFromMeta('head_signature_path', ''),
+    watermarkPath: reportWatermark().path,
+    watermarkMode: reportWatermark().mode,
     nextTermBegins: valueFromMeta('next_term_begins', 'MONDAY 27TH APRIL, 2026'),
   };
-  const schoolInfo = {
-    name: valueFromMeta('school_name', 'UNIQUE CHILDREN SCHOOL'),
-    address: valueFromMeta('school_address', 'Block 12, Plot 350 Norus Close, Omole Estate Phase 1'),
-    phone: valueFromMeta('school_phone', '08034106866'),
-    email: valueFromMeta('school_email', 'info@uniquegroupofschools.com'),
-    website: valueFromMeta('school_website', 'uniquegroupofschools.com'),
-  };
+  const schoolInfo = schoolInfoFromMeta();
 
-  return { academic, classes, classCategories, classArms, subjects, subjectTypes, classSubjects, students, teachers, staff, assignments, resultBatches, publications, settings, schoolInfo, emailConfig: smtpConfigStatus(), examTypes: EXAM_TYPES };
+  // Exact published class+exam pairs for the active term (publications above
+  // is only a recent-activity list), so Review & Publish shows the right button.
+  const publishedResults = academic
+    ? all('SELECT DISTINCT class_code AS classCode, exam_type AS examType FROM report_publications WHERE academic_id = ?', academic.id)
+    : [];
+
+  // the subjects each class's class teacher handles (the Class Teacher Subjects table)
+  const classTeacherSubjects = classes.map(c => ({ classCode: c.code, subjectIds: classTeacherSubjectIds(c.code) }));
+  return { academic, classes, classCategories, classTeacherSubjects, classArms, subjects, subjectTypes, classSubjects, students, teachers, staff, staffDesignations, staffDesignationRows, staffTypes, employmentStatuses: EMPLOYMENT_STATUSES, assignments, resultBatches, publications, publishedResults, settings, schoolInfo, emailConfig: smtpConfigStatus(), examTypes: EXAM_TYPES };
 }
 
+// Clean page addresses (/signin, /admin …) and the files behind them.
+const PAGE_ROUTES = {
+  '/signin': '/index.html',
+  '/admin': '/admin-portal.html',
+  '/teacher': '/teacher-portal.html',
+  '/student': '/student-portal.html',
+  '/cbt': '/student-cbt.html',
+  '/register': '/register.html',
+  '/reset-password': '/reset-password.html',
+};
+// Old addresses (bookmarks, emailed links) → their clean address
+const PAGE_REDIRECTS = Object.fromEntries(Object.entries(PAGE_ROUTES).map(([route, file]) => [file, route]));
+// On the exam computer the admin lands in the Exam Console and pupils go straight to the CBT
+if (EXAM_MODE) {
+  PAGE_ROUTES['/admin'] = '/exam-console.html';
+  PAGE_ROUTES['/exam-console'] = '/exam-console.html';
+  PAGE_ROUTES['/student'] = '/student-cbt.html';
+  // pupils' address: just username and password (admins use the exam server app)
+  PAGE_ROUTES['/signin'] = '/exam-signin.html';
+  // any pupil computer can test its connection to the exam server here, without signing in
+  PAGE_ROUTES['/check'] = '/exam-check.html';
+  ['/teacher', '/register', '/reset-password'].forEach(route => delete PAGE_ROUTES[route]);
+}
+
+function redirectTo(res, location) {
+  res.writeHead(302, { Location: location });
+  res.end();
+}
+
+const staticCache = new Map(); // exam computer only: file path → contents
 function serveStatic(req, res, url) {
   let pathname;
   try {
-    pathname = decodeURIComponent(url.pathname === '/' ? '/index.html' : url.pathname);
+    pathname = decodeURIComponent(url.pathname);
   } catch {
     res.writeHead(400);
     res.end('Bad request');
+    return;
+  }
+  // The browser keeps any #fragment across these redirects by itself.
+  if (pathname === '/') return redirectTo(res, '/signin' + url.search);
+  const trimmed = pathname.length > 1 ? pathname.replace(/\/+$/, '') : pathname;
+  if (PAGE_REDIRECTS[trimmed]) return redirectTo(res, PAGE_REDIRECTS[trimmed] + url.search);
+  // "/admin/" would make the page's relative script links point inside /admin/
+  if (trimmed !== pathname && PAGE_ROUTES[trimmed]) return redirectTo(res, trimmed + url.search);
+  if (PAGE_ROUTES[pathname]) pathname = PAGE_ROUTES[pathname];
+  // Uploaded images live in UPLOAD_DIR, which on Fly is the /data volume
+  // rather than the app folder.
+  if (pathname.startsWith('/uploads/')) {
+    // Pupil photos and signatures are for signed-in users only. Student
+    // documents are only ever served through the admin API.
+    if (!sessionUser(req) || pathname.startsWith('/uploads/student-docs/')) {
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Not found');
+      return;
+    }
+    const uploadPath = path.resolve(UPLOAD_DIR, `.${pathname.slice('/uploads'.length)}`);
+    const imageTypes = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg' };
+    const type = imageTypes[path.extname(uploadPath).toLowerCase()];
+    if (!type || !uploadPath.startsWith(UPLOAD_DIR + path.sep)) {
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Not found');
+      return;
+    }
+    fs.readFile(uploadPath, (err, data) => {
+      if (err) {
+        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Not found');
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': type });
+      res.end(data);
+    });
     return;
   }
   const filePath = path.resolve(ROOT, `.${pathname}`);
@@ -8587,22 +9301,27 @@ function serveStatic(req, res, url) {
   // ROOT too, so anything not on this allowlist — or inside a dot-folder — is
   // refused outright.
   const relParts = path.relative(ROOT, filePath).split(path.sep);
-  const publicExt = new Set(['.html', '.js', '.css', '.png', '.jpg', '.jpeg', '.svg', '.ico', '.webp']);
+  const publicExt = new Set(['.html', '.js', '.css', '.png', '.jpg', '.jpeg', '.svg', '.ico', '.webp', '.ttf']);
   const blocked = !filePath.startsWith(ROOT + path.sep)
     || relParts.some(part => part.startsWith('.') || part === 'node_modules')
-    || relParts[relParts.length - 1] === 'server.js'
+    || ['exam-app', 'dist'].includes(relParts[0])
+    || ['server.js', 'report-sheet.js', 'enrol-api.js', 'students-api.js', 'cbt-offline.js', 'security.js', 'offsite-backup.js', 'restore-backup.js', 'term-setup.js', 'exam-sync.js'].includes(relParts[relParts.length - 1])
     || !publicExt.has(path.extname(filePath).toLowerCase());
   if (blocked) {
     res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
     res.end('Not found');
     return;
   }
-  fs.readFile(filePath, (err, data) => {
+  // On the exam computer the page files are kept in memory: when a whole class signs
+  // in at once, reading them from disk waits behind everyone's password checks.
+  const cached = EXAM_MODE && staticCache.get(filePath);
+  (cached ? done => done(null, cached) : done => fs.readFile(filePath, done))((err, data) => {
     if (err) {
       res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
       res.end('Not found');
       return;
     }
+    if (EXAM_MODE) staticCache.set(filePath, data);
     const ext = path.extname(filePath).toLowerCase();
     const types = {
       '.html': 'text/html; charset=utf-8',
@@ -8613,8 +9332,12 @@ function serveStatic(req, res, url) {
       '.jpg': 'image/jpeg',
       '.jpeg': 'image/jpeg',
       '.svg': 'image/svg+xml',
+      '.ttf': 'font/ttf',
     };
-    res.writeHead(200, { 'Content-Type': types[ext] || 'application/octet-stream' });
+    const headers = { 'Content-Type': types[ext] || 'application/octet-stream' };
+    // images rarely change: let the browser keep them for a day instead of fetching every visit
+    if (['.png', '.jpg', '.jpeg', '.svg', '.ico'].includes(ext)) headers['Cache-Control'] = 'public, max-age=86400';
+    res.writeHead(200, headers);
     res.end(data);
   });
 }
@@ -8622,17 +9345,51 @@ function serveStatic(req, res, url) {
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
   try {
+    security.applyHeaders(req, res, url);
     if (url.pathname.startsWith('/api/')) {
+      security.trackRequest(req, res, url, sessionUser(req));
+      cbtTrial.track(req, url);
+      if (await examSync.handle(req, res, url)) return;
+      if (await cbtTrial.handle(req, res, url)) return;
+      if (await cbtOffline.handle(req, res, url)) return;
       await handleApi(req, res, url);
+      // pupils added, imported or promoted by this request get a username
+      if (req.method !== 'GET') {
+        try { assignStudentUsernames(); } catch (err) { console.error('Assigning usernames:', err); }
+      }
       return;
     }
     serveStatic(req, res, url);
   } catch (err) {
     console.error(err);
-    sendJson(res, 500, { error: 'Server error', detail: err.message });
+    // internal details stay out of public replies
+    if (!res.headersSent) sendJson(res, 500, IS_PROD ? { error: 'Server error' } : { error: 'Server error', detail: err.message });
   }
 });
 
+// On the exam computer each pupil's browser keeps its connections open between answers.
+// Node's default drops them after 5 s idle, so a pupil thinking over a question opened a
+// new connection for every answer. Windows (Home/Pro) only lets about 230 new connections
+// wait while the server is busy and refuses the rest outright ("can't connect"), so
+// fewer new connections in a full hall means none turned away.
+if (EXAM_MODE) server.keepAliveTimeout = 120e3;
+
+// run here, once everything above (including the class teacher subject rules) is defined
+setUpClassTeacherSubjects();
+applyNurseryClassSubjects();
+applyNurseryClassSubjects('kg_class_subjects_v2', ['KG'], true, true);
+nurseryClassTeachersTakeTheirSubjects();
+mergeRepeatedClassSubjects();
+combineSubjects();
+nurserySubjectTeacherSubjectsOffClassTeacher();
+
 server.listen(PORT, () => {
-  console.log(`Little Scholars portal running at http://localhost:${PORT}`);
+  console.log(`Unique Children's School portal running at http://localhost:${PORT}`);
+  if (EXAM_MODE) {
+    const lan = Object.values(require('node:os').networkInterfaces()).flat().filter(a => a && a.family === 'IPv4' && !a.internal);
+    console.log('\n  OFFLINE CBT EXAM SERVER');
+    console.log(`  On this computer:  http://localhost:${PORT}`);
+    lan.forEach(a => console.log(`  Pupils open:       http://${a.address}:${PORT}`));
+    console.log('  Keep this window open during the exam.\n');
+  }
 });

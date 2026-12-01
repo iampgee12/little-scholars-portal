@@ -1,3 +1,10 @@
+
+// A value for inline click code: a JS string literal, made safe for the HTML attribute, so names with
+// apostrophes (O'Brien) or crafted text can't end the string and run as code
+function jsArg(value) {
+  return JSON.stringify(String(value ?? '')).replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+}
+
 const EXAM_TYPES = ['Mid-Term Exam', 'Final Exam'];
 function caMaxForExamType(examType) {
   return examType === 'Mid-Term Exam' ? 40 : 30;
@@ -50,7 +57,6 @@ const state = {
   students: [],
   resultsByKey: {},
   skillRatingsByKey: {},
-  commentsByKey: {},
   gridSearch: '',
   currentStudentIndex: null,
 };
@@ -65,6 +71,43 @@ function escapeHtml(value) {
   }[char]));
 }
 
+// Typing scores doesn't reach the server, so while the teacher is busy on the page it tells
+// the server now and then, and they aren't signed out for "no activity" in the middle of a class
+let lastKeepAlive = Date.now();
+['input', 'keydown', 'click'].forEach(type => document.addEventListener(type, () => {
+  if (Date.now() - lastKeepAlive < 5 * 60e3) return;
+  lastKeepAlive = Date.now();
+  fetch('/api/session', { credentials: 'same-origin' }).catch(() => {});
+}, { passive: true }));
+
+// Scores typed but not saved yet, kept on this device so a sign-out, a reload or a search
+// doesn't lose them: { studentId: { ca, ex } } for one class subject and exam
+function draftKey() {
+  return `scoreDraft:${state.user?.id || ''}:${state.currentContext?.id}:${state.currentExam}`;
+}
+function readDraft() {
+  try { return JSON.parse(localStorage.getItem(draftKey()) || '{}') || {}; } catch { return {}; }
+}
+function writeDraft(draft) {
+  try {
+    if (Object.keys(draft).length) localStorage.setItem(draftKey(), JSON.stringify(draft));
+    else localStorage.removeItem(draftKey());
+  } catch { /* storage turned off: nothing is kept */ }
+}
+// a box back to its saved score drops out of the draft
+function rememberDraft(stuId, ca, ex) {
+  const rec = resultFor(state.currentContext.id, state.currentExam).entries?.[stuId];
+  const draft = readDraft();
+  if (String(rec?.ca ?? '') === ca && String(rec?.exam ?? '') === ex) delete draft[stuId];
+  else draft[stuId] = { ca, ex };
+  writeDraft(draft);
+}
+function forgetDraft(stuId) {
+  const draft = readDraft();
+  delete draft[stuId];
+  writeDraft(draft);
+}
+
 async function apiFetch(url, options = {}) {
   const res = await fetch(url, {
     credentials: 'same-origin',
@@ -72,7 +115,7 @@ async function apiFetch(url, options = {}) {
     ...options,
   });
   if (res.status === 401) {
-    window.location.replace('index.html');
+    window.location.replace('/signin');
     throw new Error('Authentication required');
   }
   const data = await res.json().catch(() => ({}));
@@ -109,10 +152,19 @@ function gradeClass(avg) {
   return 'gp-d';
 }
 
-function showToast(msg) {
+function showToast(msg, type = '') {
   const t = document.getElementById('toast');
   t.textContent = msg;
+  const text = String(msg || '');
+  const inferredError = /\b(error|failed|failure|invalid|required|choose|select|enter|please|must|cannot|can't|not found|already exists|already assigned|before assigning|missing|unavailable|unable|denied|blocked|expired|nothing to|no .* found|not enough|only .* can)\b/i.test(text);
+  const inferredSuccess = /\b(saved|added|switched on|switched off|turned on|turned off|now written|can now be|assigned|deleted|removed|created|updated|published|sent|verified|moved|reinstated|accepted|deactivated|reactivated|posted|uploaded|restored|completed|successful|marked|cleared|enabled|disabled|recorded|generated|copied|approved|rejected|received|changed)\b/i.test(text);
+  const status = type === 'warn' ? 'error' : type || (inferredError && !(inferredSuccess && /already verified/i.test(text)) ? 'error' : inferredSuccess ? 'success' : 'error');
+  t.classList.toggle('toast-error', status === 'error');
+  t.classList.toggle('toast-success', status === 'success');
+  t.classList.toggle('toast-info', status === 'info');
+  t.setAttribute('role', status === 'error' ? 'alert' : 'status');
   t.style.display = 'block';
+  if (window.uiPlaceToast) window.uiPlaceToast(t);
   clearTimeout(showToast._t);
   showToast._t = setTimeout(() => { t.style.display = 'none'; }, 3000);
 }
@@ -177,15 +229,7 @@ async function loadSkillRatingsForContext(ctx = state.currentContext, examType =
   state.skillRatingsByKey[skillsKey(ctx.id, examType)] = data.ratings || {};
 }
 
-function commentFor(contextId, examType, studentId) {
-  return (state.commentsByKey[skillsKey(contextId, examType)] || {})[studentId]?.comment || '';
-}
 
-async function loadCommentsForContext(ctx = state.currentContext, examType = state.currentExam) {
-  if (!canRateSkills(ctx) || !examType) return;
-  const data = await apiFetch(`/api/teacher/report-comments?contextId=${encodeURIComponent(ctx.id)}&examType=${encodeURIComponent(examType)}`);
-  state.commentsByKey[skillsKey(ctx.id, examType)] = data.comments || {};
-}
 
 function uniqueStudents() {
   const seen = new Map();
@@ -288,11 +332,315 @@ async function loadTopbarSession() {
   } catch(e) {}
 }
 
+// ── CLASS TEACHER: Review Results + Class Comments ──
+// Settings for the shared Review Results / result-sheet code (results-review.js).
+// The server only ever returns classes this teacher is class teacher of.
+const RR = {
+  role: 'teacher',
+  api: '/api/teacher',
+  classLabel: code => classTeacherClasses().find(c => c.code === code)?.label || code || '',
+  sessionLabel: () => state.academic?.sessionLabel || '',
+  openTab: tab => switchTab(tab, teacherNavItem(tab)),
+  onBroadsheetLoaded: data => rvRenderStatus(data),
+};
+
+function teacherNavItem(tab) {
+  return document.querySelector(`.nav-item[onclick*="switchTab('${tab}'"]`);
+}
+
+function classTeacherClasses() {
+  const seen = new Map();
+  (state.contexts || []).filter(c => c.teacherType === 'class_teacher')
+    .forEach(c => { if (!seen.has(c.classCode)) seen.set(c.classCode, { code: c.classCode, label: c.classLabel }); });
+  return [...seen.values()];
+}
+
+function fillClassTeacherSelect(select) {
+  const classes = classTeacherClasses();
+  const previous = select.value;
+  select.innerHTML = classes.map(c => `<option value="${escapeHtml(c.code)}">${escapeHtml(c.label)}</option>`).join('');
+  if (classes.some(c => c.code === previous)) select.value = previous;
+}
+
+// Review Results — the admin's broadsheet page without Publish/Unpublish.
+function rvInit() {
+  const sessionSel = document.getElementById('bs-session-sel');
+  const examSel = document.getElementById('bs-exam-sel');
+  const session = state.academic?.sessionLabel || '';
+  sessionSel.innerHTML = `<option value="${escapeHtml(session)}">${escapeHtml(session)}</option>`;
+  if (!examSel.options.length) {
+    examSel.innerHTML = ['Mid-Term Exam', 'Final Exam'].map(e => `<option value="${e}">${e}</option>`).join('');
+    examSel.value = state.currentExam || 'Mid-Term Exam';
+  }
+  fillClassTeacherSelect(document.getElementById('bs-class-sel'));
+}
+
+function rvRenderStatus(data) {
+  const el = document.getElementById('rv-status');
+  if (!el) return;
+  el.className = `rv-status ${data.published ? 'published' : 'unpublished'}`;
+  el.textContent = data.published
+    ? '✓ Published — comments are locked'
+    : 'Not published yet — you can still edit comments';
+}
+
+async function saveTeacherRemark(studentId, select) {
+  const classCode = document.getElementById('bs-class-sel')?.value;
+  const examType = document.getElementById('bs-exam-sel')?.value;
+  if (!classCode || !examType) return;
+  try {
+    await apiFetch('/api/teacher/class-comments', {
+      method: 'POST',
+      body: JSON.stringify({ classCode, examType, comments: [{ studentId, comment: select.value }] }),
+    });
+    if (_bsStudentsById[studentId]) _bsStudentsById[studentId].savedTeacherComment = select.value;
+    showToast('Comment saved');
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+function autoFillTeacherRemark(studentId) {
+  const select = document.getElementById(`bs-teacher-remark-${studentId}`);
+  const suggestion = _bsStudentsById[studentId]?.suggestedTeacherComment || '';
+  if (!select || !suggestion) return;
+  if (![...select.options].some(o => o.value === suggestion)) {
+    select.insertBefore(new Option(suggestion.length > 60 ? suggestion.slice(0, 60) + '…' : suggestion, suggestion), select.firstChild);
+  }
+  select.value = suggestion;
+  saveTeacherRemark(studentId, select);
+}
+
+// "View Results": every pupil's result sheet in a new tab, like the admin's.
+function previewBroadsheetResults() {
+  const classCode = document.getElementById('bs-class-sel')?.value;
+  const examType = document.getElementById('bs-exam-sel')?.value;
+  if (!classCode || !examType) return showToast('Select a class and exam first');
+  const params = new URLSearchParams({ rsClass: classCode, rsExam: examType });
+  window.open(`/teacher?${params}#classSheets`, '_blank', 'noopener');
+}
+
+function bootstrapClassSheetsLink() {
+  const params = new URLSearchParams(location.search);
+  const classCode = params.get('rsClass');
+  const examType = params.get('rsExam');
+  if (!classCode || !examType) return false;
+  switchTab('classSheets', null);
+  document.getElementById('cs-title').textContent = `${RR.classLabel(classCode)} · ${examType} Result Sheets`;
+  crcBulkView({ classCode, examType, classArmId: '', area: document.getElementById('cs-results-area') });
+  return true;
+}
+
+// Class Comments — every pupil on one screen, one Save All.
+const cc = { data: null, bank: [], dirty: new Set() };
+
+function ccInit() {
+  fillClassTeacherSelect(document.getElementById('cc-class'));
+  const exam = document.getElementById('cc-exam');
+  if (!cc.data) exam.value = state.currentExam || 'Mid-Term Exam';
+  ccLoad();
+}
+
+async function ccLoad() {
+  const classCode = document.getElementById('cc-class').value;
+  const examType = document.getElementById('cc-exam').value;
+  const main = document.getElementById('cc-main');
+  if (!classCode) {
+    main.innerHTML = '<div class="card"><div class="card-body" style="padding:24px;color:var(--text-3);text-align:center">You are not class teacher of any class.</div></div>';
+    return;
+  }
+  if (cc.dirty.size && !await uiConfirm('Discard unsaved comments? The comments you typed have not been saved yet.')) return;
+  main.innerHTML = '<div class="card"><div class="card-body" style="padding:24px;color:var(--text-3);text-align:center">Loading pupils…</div></div>';
+  try {
+    const qs = new URLSearchParams({ classCode, examType });
+    const [data, bank] = await Promise.all([
+      apiFetch(`/api/teacher/broadsheet?${qs}`),
+      cc.bank.length ? Promise.resolve({ comments: cc.bank }) : apiFetch('/api/teacher/comment-bank'),
+    ]);
+    cc.data = { ...data, classCode };
+    cc.bank = bank.comments || [];
+    cc.dirty.clear();
+    ccRender();
+  } catch (err) {
+    main.innerHTML = `<div class="card"><div class="card-body" style="padding:24px;color:#dc2626;text-align:center">${escapeHtml(err.message)}</div></div>`;
+  }
+}
+
+function ccHasScores(st) {
+  return Object.keys(cc.data.scoreMatrix?.[st.id] || {}).length > 0;
+}
+
+function ccRender() {
+  const { students, published, examType } = cc.data;
+  const locked = !!published;
+  const presetOptions = cc.bank.map(c =>
+    `<option value="${escapeHtml(c.text)}">${escapeHtml(c.text.length > 70 ? c.text.slice(0, 70) + '…' : c.text)}</option>`).join('');
+  const rows = students.map((st, i) => {
+    const scored = ccHasScores(st);
+    const band = scored ? bsGrade(st.avgPct) : null;
+    const photo = st.photoPath
+      ? `<img src="/${escapeHtml(st.photoPath)}" alt="">`
+      : `<span class="stu-av">${escapeHtml(st.initials || '')}</span>`;
+    return `<div class="cc-row" id="cc-row-${escapeHtml(st.id)}">
+      <div class="cc-pupil">${photo}<div>
+        <div class="cc-name">${i + 1}. ${escapeHtml(st.name)}</div>
+        <div class="cc-meta">${escapeHtml(st.id)}${scored ? ` · Position ${escapeHtml(String(st.position))} of ${students.length}` : ''}</div>
+        <span class="cc-avg" style="color:${scored ? gradeColor(scoreToGrade(st.avgPct)) : 'var(--text-3)'}">${scored ? `${st.avgPct}% · ${escapeHtml(band.grade)} (${escapeHtml(band.remark)})` : 'No scores yet'}</span>
+      </div></div>
+      <div class="cc-edit">
+        <div class="cc-edit-top">
+          ${cc.bank.length ? `<select class="ctrl-select" onchange="ccUsePreset(${jsArg(st.id)}, this)" ${locked ? 'disabled' : ''}>
+            <option value="">Choose a ready-made comment…</option>${presetOptions}
+          </select>` : '<span class="cc-head" style="flex:1;align-self:center;">Type a comment below, or press Auto. (Ready-made comments appear here once the admin adds them to the Comments Bank.)</span>'}
+          <button type="button" class="act-btn btn-exp" onclick="ccAuto(${jsArg(st.id)})" ${locked || !scored ? 'disabled' : ''} title="Pick a suitable comment from this pupil's score">&#x21bb; Auto</button>
+        </div>
+        <textarea id="cc-text-${escapeHtml(st.id)}" rows="2" maxlength="500" placeholder="Type the class teacher's comment for ${escapeHtml(st.name)}…" oninput="ccMarkDirty(${jsArg(st.id)})" ${locked ? 'disabled' : ''}>${escapeHtml(st.savedTeacherComment || '')}</textarea>
+        <div class="cc-edit-foot">
+          <div class="cc-head"><strong>Head of School's comment:</strong> ${escapeHtml(st.headComment || '—')}</div>
+          ${locked ? '' : `<button type="button" class="act-btn btn-save cc-save-one" id="cc-save-${escapeHtml(st.id)}" onclick="ccSaveOne(${jsArg(st.id)}, this)" disabled>Saved</button>`}
+        </div>
+      </div>
+    </div>`;
+  }).join('');
+
+  const emptyCount = students.filter(st => !(st.savedTeacherComment || '').trim()).length;
+  document.getElementById('cc-main').innerHTML = `
+    ${locked ? `<div class="result-locked-note">This ${escapeHtml(examType)} result has been published, so comments can no longer be changed. Ask the admin to unpublish it if a correction is needed.</div>` : ''}
+    <div class="cc-toolbar">
+      <span class="cc-saved">${students.length} pupil${students.length === 1 ? '' : 's'} · <span id="cc-empty-count">${emptyCount}</span> without a comment</span>
+      <span class="spacer"></span>
+      <span class="cc-dirty" id="cc-dirty" style="display:none;"></span>
+      ${locked ? '' : `<button class="act-btn btn-exp" onclick="ccAutoFillEmpty()">&#x21bb; Auto-fill empty comments</button>
+      <button class="act-btn btn-save" id="cc-save-btn" onclick="ccSaveAll(this)">Save All</button>`}
+    </div>
+    <div class="cc-list">${rows || '<div class="card"><div class="card-body" style="padding:24px;color:var(--text-3);text-align:center">No pupils in this class.</div></div>'}</div>
+    ${locked || !students.length ? '' : `<div class="cc-toolbar" style="margin-top:12px;"><span class="spacer"></span><button class="act-btn btn-save" onclick="ccSaveAll(this)">Save All</button></div>`}`;
+  ccUpdateDirty();
+}
+
+function ccMarkDirty(studentId) {
+  cc.dirty.add(studentId);
+  document.getElementById(`cc-row-${studentId}`)?.classList.add('dirty');
+  ccSetRowSaved(studentId, false);
+  ccUpdateDirty();
+}
+
+// Each pupil's own Save button: "Save" while there are unsaved changes, "Saved" once stored.
+function ccSetRowSaved(studentId, saved) {
+  document.getElementById(`cc-row-${studentId}`)?.classList.toggle('dirty', !saved);
+  const btn = document.getElementById(`cc-save-${studentId}`);
+  if (!btn) return;
+  btn.disabled = saved;
+  btn.textContent = saved ? 'Saved' : 'Save';
+}
+
+function ccUpdateDirty() {
+  const el = document.getElementById('cc-dirty');
+  if (el) {
+    el.style.display = cc.dirty.size ? '' : 'none';
+    el.textContent = `● ${cc.dirty.size} unsaved change${cc.dirty.size === 1 ? '' : 's'}`;
+  }
+  const empty = document.getElementById('cc-empty-count');
+  if (empty && cc.data) {
+    empty.textContent = cc.data.students.filter(st => !(document.getElementById(`cc-text-${st.id}`)?.value || '').trim()).length;
+  }
+}
+
+function ccSetText(studentId, text) {
+  const box = document.getElementById(`cc-text-${studentId}`);
+  if (!box || box.disabled) return;
+  box.value = text;
+  ccMarkDirty(studentId);
+}
+
+function ccUsePreset(studentId, select) {
+  if (select.value) ccSetText(studentId, select.value);
+  select.value = '';
+}
+
+function ccAuto(studentId) {
+  const st = cc.data.students.find(s => s.id === studentId);
+  if (st?.suggestedTeacherComment) ccSetText(studentId, st.suggestedTeacherComment);
+}
+
+function ccAutoFillEmpty() {
+  let filled = 0;
+  cc.data.students.forEach(st => {
+    const box = document.getElementById(`cc-text-${st.id}`);
+    if (box && !box.value.trim() && ccHasScores(st) && st.suggestedTeacherComment) {
+      ccSetText(st.id, st.suggestedTeacherComment);
+      filled++;
+    }
+  });
+  showToast(filled ? `Filled ${filled} comment${filled === 1 ? '' : 's'} — review them, then Save All` : 'No empty comments to fill for pupils with scores');
+}
+
+async function ccSaveComments(studentIds) {
+  const comments = studentIds.map(studentId => ({ studentId, comment: document.getElementById(`cc-text-${studentId}`)?.value || '' }));
+  await apiFetch('/api/teacher/class-comments', {
+    method: 'POST',
+    body: JSON.stringify({ classCode: cc.data.classCode, examType: cc.data.examType, comments }),
+  });
+  comments.forEach(({ studentId, comment }) => {
+    const st = cc.data.students.find(s => s.id === studentId);
+    if (st) st.savedTeacherComment = comment;
+    // Only mark saved if nothing was typed while the save was in flight.
+    if ((document.getElementById(`cc-text-${studentId}`)?.value || '') === comment) {
+      cc.dirty.delete(studentId);
+      ccSetRowSaved(studentId, true);
+    }
+  });
+  ccUpdateDirty();
+  return comments;
+}
+
+async function ccSaveOne(studentId, btn) {
+  if (!cc.dirty.has(studentId)) return;
+  btn.disabled = true;
+  btn.textContent = 'Saving…';
+  try {
+    await ccSaveComments([studentId]);
+    const st = cc.data.students.find(s => s.id === studentId);
+    showToast(`Comment saved for ${st?.name || studentId}`);
+  } catch (err) {
+    ccSetRowSaved(studentId, false);
+    showToast(err.message);
+  }
+}
+
+async function ccSaveAll(btn) {
+  if (!cc.dirty.size) return showToast('Nothing to save — all comments are up to date');
+  btn.disabled = true;
+  try {
+    const comments = await ccSaveComments([...cc.dirty]);
+    showToast(`Saved ${comments.length} comment${comments.length === 1 ? '' : 's'}`);
+  } catch (err) {
+    showToast(err.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+window.addEventListener('beforeunload', e => {
+  if (cc.dirty.size) { e.preventDefault(); e.returnValue = ''; }
+});
+
+// Line under the teacher's name on the sidebar card: a class teacher sees
+// their class ("Year 6"); a subject teacher sees their subjects, or just
+// "Subject Teacher" once there are more than three.
+function teacherCardLabel(contexts) {
+  const classes = [...new Set(contexts.filter(c => c.teacherType === 'class_teacher').map(c => c.classLabel))];
+  if (classes.length) return classes.join(', ');
+  const subjects = [...new Set(contexts.map(c => c.subjectName))];
+  if (!subjects.length) return 'No assignments';
+  return subjects.length > 3 ? 'Subject Teacher' : subjects.join(', ');
+}
+
 async function init() {
   try {
     const session = await apiFetch('/api/session');
     if (session.user.role !== 'teacher') {
-      window.location.replace('index.html');
+      window.location.replace('/signin');
       return;
     }
     state.user = session.user;
@@ -302,16 +650,19 @@ async function init() {
     state.contexts = setup.contexts || [];
 
     const teacher = setup.teacher || state.user;
-    document.getElementById('t-avatar').textContent = teacher.initials;
+    renderUserAvatar(document.getElementById('t-avatar'), state.user);
     document.getElementById('t-name').textContent = teacher.name;
     const chipEl = document.getElementById('t-chip'); if (chipEl) chipEl.textContent = teacher.chip || teacher.name.toUpperCase();
     document.getElementById('t-greeting').textContent = `${greeting()}, ${teacher.firstName}.`;
-    document.title = `Little Scholars - ${teacher.name}`;
     loadTopbarSession();
 
-    const subjects = [...new Set(state.contexts.map(ctx => ctx.subjectName))];
-    document.getElementById('t-subj').textContent = subjects.join(', ') || 'No assignments';
+    document.getElementById('t-subj').textContent = teacherCardLabel(state.contexts);
+    document.querySelectorAll('.ct-only').forEach(el => { el.style.display = classTeacherClasses().length ? '' : 'none'; });
+    loadGradeScaleFromServer();
     document.getElementById('ctx-session').textContent = `${state.academic.sessionLabel} - ${state.academic.termLabel}`;
+    // the dashboard's line: the current term and session, then today's date
+    const dashSub = document.getElementById('t-dash-sub');
+    if (dashSub) dashSub.textContent = [[state.academic.termLabel, state.academic.sessionLabel].filter(Boolean).join(', '), new Date().toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })].filter(Boolean).join(' · ');
     document.getElementById('re-examtype').value = 'Mid-Term Exam';
 
     if (!state.contexts.length) {
@@ -322,7 +673,8 @@ async function init() {
       return;
     }
 
-    populateClassAndSubjectControls(state.contexts[0]);
+    // class is picked for them, but the subject starts on "Select subject..." so they choose it
+    populateClassAndSubjectControls({ classCode: state.contexts[0].classCode });
     await refreshAllResults();
     populateDashboard();
     populateStudents();
@@ -336,6 +688,8 @@ async function init() {
 function populateDashboard() {
   const assignedStudents = uniqueStudents();
   document.getElementById('d-students').textContent = assignedStudents.length;
+  const classCount = uniqueContextClasses().length;
+  document.getElementById('d-class-count').textContent = `${classCount} class${classCount === 1 ? '' : 'es'}`;
 
   let pending = 0;
   let published = 0;
@@ -420,11 +774,12 @@ function populateStudents() {
     const grade = scoreToGrade(student.avg);
     const tr = document.createElement('tr');
     tr.dataset.name = student.name.toLowerCase();
-    tr.dataset.id = student.id.toLowerCase();
+    tr.dataset.id = `${student.id} ${student.username || ''}`.toLowerCase();
     tr.innerHTML = `
       <td><span style="color:var(--text-3);font-family:'DM Mono',monospace;font-size:11px;">${i + 1}</span></td>
-      <td><span class="stu-av">${escapeHtml(student.initials)}</span><strong>${escapeHtml(student.name)}</strong></td>
+      <td>${pupilAvatar(student)}<strong>${escapeHtml(student.name)}</strong></td>
       <td style="font-family:'DM Mono',monospace;font-size:11px;color:var(--text-3);">${escapeHtml(student.id)}</td>
+      <td style="font-family:'DM Mono',monospace;font-weight:700;">${student.username ? escapeHtml(student.username) : '<span style="color:var(--text-3);font-weight:400;">—</span>'}</td>
       <td style="color:var(--text-2);">Class ${escapeHtml(student.cls)}</td>
       <td style="font-family:'DM Mono',monospace;font-weight:700;">${student.avg}%</td>
       <td><span class="grade-pill ${gradeClass(student.avg)}">${grade}</span></td>
@@ -492,21 +847,23 @@ function renderResultsGrid() {
   const filtered = q
     ? students.filter(student => student.name.toLowerCase().includes(q) || student.id.toLowerCase().includes(q))
     : students;
+  const draft = saved.published ? {} : readDraft();
 
   const rows = filtered.map(student => {
     const idx = students.indexOf(student);
     const rec = saved.entries?.[student.id];
-    const caV = rec ? rec.ca ?? '' : '';
-    const exV = rec ? rec.exam ?? '' : '';
+    const typed = draft[student.id];
+    const caV = typed ? escapeHtml(typed.ca) : rec ? rec.ca ?? '' : '';
+    const exV = typed ? escapeHtml(typed.ex) : rec ? rec.exam ?? '' : '';
     const total = rec ? rec.total : null;
     const scorePct = pctForExam(total, state.currentExam);
     const grade = scorePct != null ? scoreToGrade(scorePct) : '-';
     const color = gradeColor(grade);
     const statusChip = rec ? '<span class="chip-green">Saved</span>' : '<span class="chip-gray">Empty</span>';
     return `<tr id="row-${student.id}" class="${rec ? 'row-saved' : ''}">
-      <td><div class="stu-cell"><span class="stu-av">${escapeHtml(student.initials)}</span><div><div class="stu-full">${escapeHtml(student.name)}</div><div class="stu-id">${escapeHtml(student.id)}</div></div></div></td>
-      <td><div class="score-wrap"><input type="number" min="0" max="${caMax}" class="score-input${caV !== '' ? ' has-val' : ''}" id="ca-${student.id}" value="${caV}" placeholder="-" oninput="calcRow('${student.id}','${isCA ? 'ca' : 'both'}')"><span class="max-lbl">/${caMax}</span></div></td>
-      ${!isCA ? `<td><div class="score-wrap"><input type="number" min="0" max="70" class="score-input${exV !== '' ? ' has-val' : ''}" id="ex-${student.id}" value="${exV}" placeholder="-" oninput="calcRow('${student.id}','both')"><span class="max-lbl">/70</span></div></td>` : ''}
+      <td><div class="stu-cell">${pupilAvatar(student)}<div><div class="stu-full">${escapeHtml(student.name)}</div><div class="stu-id">${escapeHtml(student.id)}</div></div></div></td>
+      <td><div class="score-wrap"><input type="text" inputmode="numeric" autocomplete="off" data-max="${caMax}" data-col="ca" class="score-input score-field${caV !== '' ? ' has-val' : ''}" id="ca-${student.id}" value="${caV}" placeholder="-" oninput="calcRow(${jsArg(student.id)},${jsArg(isCA ? 'ca' : 'both')})"><span class="max-lbl">/${caMax}</span></div></td>
+      ${!isCA ? `<td><div class="score-wrap"><input type="text" inputmode="numeric" autocomplete="off" data-max="70" data-col="ex" class="score-input score-field${exV !== '' ? ' has-val' : ''}" id="ex-${student.id}" value="${exV}" placeholder="-" oninput="calcRow(${jsArg(student.id)},'both')"><span class="max-lbl">/70</span></div></td>` : ''}
       <td class="tot-cell" id="tot-${student.id}" style="color:${total != null ? color : 'var(--text-3)'};">${total != null ? total : '-'}</td>
       <td class="grade-cell"><span class="grade-pill ${scorePct != null ? gradeClass(scorePct) : ''}" id="grd-${student.id}" style="${total == null ? 'background:var(--black-3);color:var(--text-3);' : ''}">${grade}</span></td>
       <td class="stat-cell" id="sta-${student.id}">${statusChip}</td>
@@ -524,6 +881,7 @@ function renderResultsGrid() {
         <span class="${saved.savedAt ? 'chip-green' : 'chip-amber'}">${saved.savedAt ? `Saved - ${escapeHtml(saved.savedAt)}` : 'Not yet saved'}</span>
       </div>
       <div class="card-body">
+        ${Object.keys(draft).length ? `<div class="chip-amber" style="display:block;margin-bottom:14px;padding:10px 12px;font-size:12px;line-height:1.5;">Scores you typed earlier but did not save are back in the boxes. Check them, then press Save All.</div>` : ''}
         <div class="prog-track" style="margin-bottom:16px;"><div class="prog-fill" style="width:${pct}%;"></div></div>
         <div style="display:flex;align-items:center;gap:8px;margin-bottom:14px;flex-wrap:wrap;">
           <span style="font-size:11px;color:var(--text-3);">${filtered.length} student${filtered.length !== 1 ? 's' : ''}</span>
@@ -546,6 +904,22 @@ function renderResultsGrid() {
         <div class="tbl-actions"><button class="act-btn btn-clear" onclick="clearSheet()">Clear All</button><button class="act-btn btn-exp" onclick="exportResultsCsv()">Export CSV</button><button class="act-btn btn-save" onclick="saveResults()">Save All</button></div>
       </div>
     </div>`;
+  // rows brought back from the draft show their total, grade and "Unsaved"
+  filtered.filter(student => draft[student.id]).forEach(student => calcRow(student.id, isCA ? 'ca' : 'both'));
+  applyResultLock();
+}
+
+// A published result is read-only for teachers (the server enforces this
+// too): grey out every score/rating box and hide the save/clear buttons.
+function applyResultLock() {
+  const saved = resultFor(state.currentContext.id, state.currentExam);
+  if (!saved.published) return;
+  const main = document.getElementById('results-main');
+  main.querySelectorAll('input, select, textarea').forEach(el => {
+    if (el.id !== 'grid-search-input') el.disabled = true;
+  });
+  main.querySelectorAll('.btn-save, .btn-clear, .ep-save-btn, .ep-clear-btn').forEach(btn => { btn.style.display = 'none'; });
+  main.insertAdjacentHTML('afterbegin', `<div class="result-locked-note">This ${escapeHtml(state.currentExam)} result for ${escapeHtml(state.currentContext.classLabel)} has been published, so scores can no longer be changed. Ask the admin to unpublish it if a correction is needed.</div>`);
 }
 
 async function openStudentPanel(idx) {
@@ -563,8 +937,9 @@ function renderStudentPanel() {
   const isCA = state.currentExam !== 'Final Exam';
   const caMax = caMaxForExamType(state.currentExam);
   const caLabel = isCA ? 'Mid-Term Score' : 'Continuous Assessment';
-  const caVal = rec ? rec.ca ?? '' : '';
-  const exVal = rec ? rec.exam ?? '' : '';
+  const typed = saved.published ? null : readDraft()[student.id];
+  const caVal = typed ? escapeHtml(typed.ca) : rec ? rec.ca ?? '' : '';
+  const exVal = typed ? escapeHtml(typed.ex) : rec ? rec.exam ?? '' : '';
   const total = rec ? rec.total : null;
   const scorePct = pctForExam(total, state.currentExam);
   const grade = scorePct != null ? scoreToGrade(scorePct) : '-';
@@ -575,7 +950,7 @@ function renderStudentPanel() {
   document.getElementById('results-main').innerHTML = `
     <div class="entry-panel">
       <div class="ep-nav">
-        <button class="ep-back-btn" onclick="backToGrid()">&larr; Back to Grid</button>
+        <button class="ep-back-btn" onclick="backToGrid()">Back to Grid</button>
         <span style="font-size:11px;color:var(--text-3);">Student ${idx + 1} of ${state.students.length}</span>
         <div class="ep-nav-arrows">
           <button class="ep-arr-btn" onclick="navigateStudent(-1)" ${idx <= 0 ? 'disabled' : ''} title="Previous student">&lt;</button>
@@ -583,19 +958,19 @@ function renderStudentPanel() {
         </div>
       </div>
       <div class="ep-who">
-        <div class="ep-who-av">${escapeHtml(student.initials)}</div>
+        ${pupilAvatar(student, 'ep-who-av')}
         <div><div class="ep-who-name">${escapeHtml(student.name)}</div><div class="ep-who-id">${escapeHtml(student.id)}</div></div>
         <div class="ep-who-pos"><div class="ep-pos-num">${escapeHtml(ctx.classLabel)} - ${escapeHtml(ctx.subjectName)}</div><div class="ep-pos-num" style="margin-top:2px;">${escapeHtml(state.currentExam)}</div></div>
       </div>
       <div class="ep-score-row">
         <div class="ep-score-box">
           <div class="ep-score-lbl">${caLabel} <span style="opacity:0.5;">(max ${caMax})</span></div>
-          <input type="number" min="0" max="${caMax}" id="ep-ca" class="ep-input-big${caVal !== '' ? ' has-val' : ''}" value="${caVal}" placeholder="-" oninput="epCalc('${student.id}','${isCA ? 'ca' : 'both'}')">
+          <input type="text" inputmode="numeric" autocomplete="off" data-max="${caMax}" data-col="ep" id="ep-ca" class="ep-input-big score-field${caVal !== '' ? ' has-val' : ''}" value="${caVal}" placeholder="-" oninput="epCalc(${jsArg(student.id)},${jsArg(isCA ? 'ca' : 'both')})">
           <div class="ep-max-lbl">out of ${caMax}</div>
         </div>
         ${!isCA ? `<div class="ep-score-box">
           <div class="ep-score-lbl">Examination Score <span style="opacity:0.5;">(max 70)</span></div>
-          <input type="number" min="0" max="70" id="ep-ex" class="ep-input-big${exVal !== '' ? ' has-val' : ''}" value="${exVal}" placeholder="-" oninput="epCalc('${student.id}','both')">
+          <input type="text" inputmode="numeric" autocomplete="off" data-max="70" data-col="ep" id="ep-ex" class="ep-input-big score-field${exVal !== '' ? ' has-val' : ''}" value="${exVal}" placeholder="-" oninput="epCalc(${jsArg(student.id)},'both')">
           <div class="ep-max-lbl">out of 70</div>
         </div>` : `<div class="ep-score-box" style="display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;"><div style="font-size:11px;color:var(--text-3);">CA-only exam</div><div style="font-size:11px;color:var(--text-3);">No exam score required</div></div>`}
       </div>
@@ -609,10 +984,12 @@ function renderStudentPanel() {
       </div>
       ${renderSkillRatingsPanel(student)}
       <div class="ep-actions">
-        <button class="ep-clear-btn" onclick="epClear('${student.id}')">Clear</button>
-        <button class="ep-save-btn" onclick="epSave('${student.id}', '${isCA ? 'ca' : 'both'}')">Save Score</button>
+        <button class="ep-clear-btn" onclick="epClear(${jsArg(student.id)})">Clear</button>
+        <button class="ep-save-btn" onclick="epSave(${jsArg(student.id)}, ${jsArg(isCA ? 'ca' : 'both')})">Save Score</button>
       </div>
     </div>`;
+  if (typed) epCalc(student.id, isCA ? 'ca' : 'both');
+  applyResultLock();
 }
 
 
@@ -645,7 +1022,7 @@ function renderSkillRatingsPanel(student) {
           <div style="font-size:12px;font-weight:700;color:var(--text-1);">Class Teacher Skills Rating</div>
           <div style="font-size:10px;color:var(--text-3);font-family:'DM Mono',monospace;margin-top:2px;">These ratings print on the PDF result.</div>
         </div>
-        <button class="ep-save-btn" onclick="saveSkillRatings('${escapeHtml(student.id)}')" style="padding:8px 16px;font-size:12px;">Save Skills</button>
+        <button class="ep-save-btn" onclick="saveSkillRatings(${jsArg(student.id)})" style="padding:8px 16px;font-size:12px;">Save Skills</button>
       </div>
       <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px;">${groupHtml}</div>
       <div style="font-size:10px;color:${ratings.updatedAt ? 'var(--green)' : 'var(--text-3)'};font-family:'DM Mono',monospace;margin-top:8px;" id="skill-saved-at">${ratings.updatedAt ? `Skills saved - ${escapeHtml(ratings.updatedAt)}` : 'Skills not saved yet'}</div>
@@ -662,6 +1039,7 @@ function epCalc(stuId, mode) {
   const ca = caEl ? parseInt(caEl.value, 10) : NaN;
   const ex = exEl ? parseInt(exEl.value, 10) : NaN;
   const caMax = caMaxForExamType(state.currentExam);
+  if (caEl) rememberDraft(stuId, caEl.value, exEl ? exEl.value : '');
 
   if (caEl) {
     caEl.classList.toggle('err-val', caEl.value !== '' && (Number.isNaN(ca) || ca < 0 || ca > caMax));
@@ -724,6 +1102,7 @@ async function epSave(stuId, mode) {
       }),
     });
     state.resultsByKey[entryKey(state.currentContext.id, state.currentExam)] = data.result;
+    forgetDraft(stuId);
     showToast(`Score saved for ${state.students[state.currentStudentIndex].name}`);
     populateDashboard();
     renderPublished();
@@ -825,6 +1204,7 @@ function calcRow(stuId, mode) {
   const ca = caEl ? parseInt(caEl.value, 10) : NaN;
   const ex = exEl ? parseInt(exEl.value, 10) : NaN;
   const caMax = caMaxForExamType(state.currentExam);
+  if (caEl) rememberDraft(stuId, caEl.value, exEl ? exEl.value : '');
 
   if (caEl) {
     caEl.classList.toggle('err-val', caEl.value !== '' && (Number.isNaN(ca) || ca < 0 || ca > caMax));
@@ -859,15 +1239,21 @@ function calcRow(stuId, mode) {
 }
 
 async function saveResults() {
+  // Save All replaces the whole sheet, so a pupil hidden by the search keeps their typed
+  // or saved score instead of losing it
+  const draft = readDraft();
+  const saved = resultFor(state.currentContext.id, state.currentExam).entries || {};
   const entries = [];
   for (const student of state.students) {
     const caEl = document.getElementById(`ca-${student.id}`);
     const exEl = document.getElementById(`ex-${student.id}`);
-    if (!caEl || caEl.value === '') continue;
+    const fromBoxes = caEl ? { ca: caEl.value, ex: exEl ? exEl.value : '' } : null;
+    const scores = fromBoxes || draft[student.id] || { ca: String(saved[student.id]?.ca ?? ''), ex: String(saved[student.id]?.exam ?? '') };
+    if (scores.ca === '') continue;
     entries.push({
       studentId: student.id,
-      ca: parseInt(caEl.value, 10),
-      exam: exEl && exEl.value !== '' ? parseInt(exEl.value, 10) : null,
+      ca: parseInt(scores.ca, 10),
+      exam: scores.ex !== '' ? parseInt(scores.ex, 10) : null,
     });
   }
   if (!entries.length) return showToast('Enter at least one score before saving');
@@ -882,6 +1268,7 @@ async function saveResults() {
       }),
     });
     state.resultsByKey[entryKey(state.currentContext.id, state.currentExam)] = data.result;
+    writeDraft({});
     populateDashboard();
     renderPublished();
     showToast(`${entries.length} result${entries.length === 1 ? '' : 's'} saved successfully`);
@@ -900,6 +1287,7 @@ function clearSheet() {
         el.classList.remove('has-val', 'err-val');
       }
     });
+    if (document.getElementById(`ca-${student.id}`)) rememberDraft(student.id, '', '');
     const rowEl = document.getElementById(`row-${student.id}`);
     if (rowEl) rowEl.classList.remove('row-saved');
     const totalEl = document.getElementById(`tot-${student.id}`);
@@ -955,7 +1343,7 @@ function renderPublished() {
           const color = gradeColor(grade);
           const remark = scorePct >= 80 ? 'Excellent' : scorePct >= 65 ? 'Very Good' : scorePct >= 50 ? 'Good' : 'Below Average';
           const remarkClass = scorePct >= 80 ? 'rm-ex' : scorePct >= 65 ? 'rm-vg' : scorePct >= 50 ? 'rm-gd' : 'rm-av';
-          return `<tr><td style="color:var(--text-3);font-family:'DM Mono',monospace;font-size:11px;">${i + 1}</td><td><span class="stu-av" style="margin-right:6px;">${escapeHtml(row.student.initials)}</span><strong>${escapeHtml(row.student.name)}</strong></td>${hasExam ? `<td style="font-family:'DM Mono',monospace;">${row.entry.ca}</td><td style="font-family:'DM Mono',monospace;">${row.entry.exam ?? '-'}</td>` : `<td style="font-family:'DM Mono',monospace;">${row.entry.ca}</td>`}<td style="font-family:'DM Mono',monospace;font-weight:700;color:${color};">${row.entry.total}</td><td><span style="font-family:'DM Mono',monospace;font-size:12px;font-weight:700;color:${color};">${grade}</span></td><td><span class="remark-tag ${remarkClass}">${remark}</span></td></tr>`;
+          return `<tr><td style="color:var(--text-3);font-family:'DM Mono',monospace;font-size:11px;">${i + 1}</td><td>${pupilAvatar(row.student)}<strong>${escapeHtml(row.student.name)}</strong></td>${hasExam ? `<td style="font-family:'DM Mono',monospace;">${row.entry.ca}</td><td style="font-family:'DM Mono',monospace;">${row.entry.exam ?? '-'}</td>` : `<td style="font-family:'DM Mono',monospace;">${row.entry.ca}</td>`}<td style="font-family:'DM Mono',monospace;font-weight:700;color:${color};">${row.entry.total}</td><td><span style="font-family:'DM Mono',monospace;font-size:12px;font-weight:700;color:${color};">${grade}</span></td><td><span class="remark-tag ${remarkClass}">${remark}</span></td></tr>`;
         }).join('')}</tbody>
       </table></div></div>
     </div>`;
@@ -1186,7 +1574,8 @@ function gbRenderClassOverview(classCode, examType, contexts) {
   const students = (contexts[0]?.students || [])
     .filter(student => !classArmId || String(student.classArmId) === String(classArmId))
     .slice().sort((a, b) => a.name.localeCompare(b.name));
-  const subjectCols = contexts.slice().sort((a, b) => a.subjectName.localeCompare(b.subjectName));
+  // the server sends each class's subjects in the school's order
+  const subjectCols = contexts.slice();
   const max = totalMaxForExamType(examType);
 
   const rows = students.map(student => {
@@ -1207,12 +1596,11 @@ function gbRenderClassOverview(classCode, examType, contexts) {
     }).join('');
     const avgPct = counted ? Math.round((total / (counted * max)) * 100) : null;
     return `<tr>
-      <td><div class="stu-cell"><span class="stu-av">${escapeHtml(student.initials)}</span><div><div class="stu-full">${escapeHtml(student.name)}</div><div class="stu-id">${escapeHtml(student.id)}</div></div></div></td>
+      <td><div class="stu-cell">${pupilAvatar(student)}<div><div class="stu-full">${escapeHtml(student.name)}</div><div class="stu-id">${escapeHtml(student.id)}</div></div></div></td>
       ${cells}
       <td class="c" style="font-weight:700;">${avgPct != null ? avgPct + '%' : '-'}</td>
       <td class="c" style="white-space:nowrap;">
-        <button class="row-open-btn" onclick="previewTeacherReport('${escapeHtml(student.id)}','${escapeHtml(classCode)}','${escapeHtml(examType)}')" title="Preview the final PDF result">&#x1F50D; Preview</button>
-        ${isClassTeacherForClass(classCode) ? `<button class="row-open-btn" onclick="gbOpenCommentModal('${escapeHtml(student.id)}')" title="Write a comment based on overall performance">&#x1F4AC; Comment</button>` : ''}
+        <button class="row-open-btn" onclick="previewTeacherReport(${jsArg(student.id)},${jsArg(classCode)},${jsArg(examType)})" title="Preview the final PDF result">Preview</button>
       </td>
     </tr>`;
   }).join('');
@@ -1234,90 +1622,8 @@ function previewTeacherReport(studentId, classCode, examType) {
   window.open(`/api/teacher/reports/preview?${params.toString()}`, '_blank', 'noopener');
 }
 
-// Class Teacher's Comment, written against the student's OVERALL performance
-// across every subject in the class — not tied to any one subject context.
-async function gbOpenCommentModal(studentId) {
-  const classCode = document.getElementById('gb-class').value;
-  const examType = document.getElementById('gb-examtype').value;
-  const contexts = state.contexts.filter(ctx => ctx.classCode === classCode);
-  if (!contexts.length) return;
-  const anchorCtx = contexts[0];
-  const student = (anchorCtx.students || []).find(s => s.id === studentId);
-  if (!student) return;
 
-  await loadCommentsForContext(anchorCtx, examType);
 
-  const max = totalMaxForExamType(examType);
-  let total = 0;
-  let counted = 0;
-  const subjectRows = contexts.slice().sort((a, b) => a.subjectName.localeCompare(b.subjectName)).map(ctx => {
-    const result = resultFor(ctx.id, examType);
-    const rec = result.entries?.[studentId];
-    const isAbsent = !!rec?.isAbsent;
-    const isExcluded = !!rec?.isExcluded;
-    const score = rec ? rec.total : null;
-    if (!isAbsent && !isExcluded && score != null) { total += score; counted++; }
-    const scorePct = (!isAbsent && !isExcluded && score != null) ? pctForExam(score, examType) : null;
-    const grade = scorePct != null ? scoreToGrade(scorePct) : '-';
-    const display = isAbsent ? 'ABS' : isExcluded ? 'Excluded' : (score != null ? score : '-');
-    return { name: ctx.subjectName, display, grade };
-  });
-  const avgPct = counted ? Math.round((total / (counted * max)) * 100) : null;
-
-  state.gbCommentTarget = { studentId, examType, anchorContextId: anchorCtx.id };
-  document.getElementById('gb-comment-modal-title').textContent = `Comment — ${student.name}`;
-  const comment = commentFor(anchorCtx.id, examType, studentId);
-  document.getElementById('gb-comment-modal-body').innerHTML = `
-    <div style="padding:18px;">
-      <div style="display:flex;align-items:center;gap:12px;margin-bottom:14px;">
-        <div class="stu-av" style="width:36px;height:36px;font-size:13px;">${escapeHtml(student.initials)}</div>
-        <div>
-          <div style="font-weight:700;font-size:14px;">${escapeHtml(student.name)}</div>
-          <div style="font-size:11px;color:var(--text-3);">${escapeHtml(student.id)} &middot; ${escapeHtml(examType)}</div>
-        </div>
-        <div style="margin-left:auto;text-align:right;">
-          <div style="font-size:20px;font-weight:700;color:${avgPct != null ? gradeColor(scoreToGrade(avgPct)) : 'var(--text-3)'};">${avgPct != null ? avgPct + '%' : '-'}</div>
-          <div style="font-size:10px;color:var(--text-3);">Overall Average</div>
-        </div>
-      </div>
-      <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:8px;margin-bottom:16px;">
-        ${subjectRows.map(r => `<div style="background:var(--black-2);border:1px solid var(--border);border-radius:var(--radius-sm);padding:8px 10px;">
-          <div style="font-size:10px;color:var(--text-3);margin-bottom:2px;">${escapeHtml(r.name)}</div>
-          <div style="font-size:13px;font-weight:700;">${r.display}${r.grade !== '-' ? ` <span style="font-size:10px;color:var(--text-3);">(${r.grade})</span>` : ''}</div>
-        </div>`).join('')}
-      </div>
-      <div style="font-size:12px;font-weight:700;margin-bottom:6px;">Class Teacher's Comment</div>
-      <div style="font-size:10px;color:var(--text-3);margin-bottom:8px;">Base this on the student's overall performance across all subjects, not one subject alone. Leave blank to auto-fill from the comments bank.</div>
-      <textarea id="gb-comment-input" rows="4" placeholder="e.g. A well-rounded term overall — keep up the consistent effort across subjects." style="width:100%;font-family:inherit;font-size:12px;border:1px solid var(--border);border-radius:var(--radius-sm);padding:10px;resize:vertical;">${escapeHtml(comment)}</textarea>
-      <div style="display:flex;justify-content:flex-end;margin-top:14px;">
-        <button class="ep-save-btn" onclick="gbSaveComment()">Save Comment</button>
-      </div>
-    </div>`;
-  document.getElementById('gb-comment-modal').style.display = 'flex';
-}
-
-function gbCloseCommentModal() {
-  document.getElementById('gb-comment-modal').style.display = 'none';
-  state.gbCommentTarget = null;
-}
-
-async function gbSaveComment() {
-  const target = state.gbCommentTarget;
-  if (!target) return;
-  const comment = document.getElementById('gb-comment-input')?.value || '';
-  try {
-    await apiFetch('/api/teacher/report-comments', {
-      method: 'POST',
-      body: JSON.stringify({ contextId: target.anchorContextId, examType: target.examType, studentId: target.studentId, comment }),
-    });
-    const key = skillsKey(target.anchorContextId, target.examType);
-    state.commentsByKey[key] = { ...(state.commentsByKey[key] || {}), [target.studentId]: { comment } };
-    showToast('Comment saved');
-    gbCloseCommentModal();
-  } catch (err) {
-    showToast(err.message);
-  }
-}
 
 function gbRender(ctx, examType) {
   const result = resultFor(ctx.id, examType);
@@ -1335,11 +1641,11 @@ function gbRender(ctx, examType) {
     const color = (isAbsent || isExcluded) ? 'var(--text-3)' : gradeColor(grade);
     const totalDisplay = isAbsent ? 'ABS' : isExcluded ? 'Excluded' : (total != null ? total : '-');
     return `<tr>
-      <td><div class="stu-cell"><span class="stu-av">${escapeHtml(student.initials)}</span><div><div class="stu-full">${escapeHtml(student.name)}</div><div class="stu-id">${escapeHtml(student.id)}</div></div></div></td>
+      <td><div class="stu-cell">${pupilAvatar(student)}<div><div class="stu-full">${escapeHtml(student.name)}</div><div class="stu-id">${escapeHtml(student.id)}</div></div></div></td>
       <td class="tot-cell" style="color:${color};">${totalDisplay}</td>
       <td class="grade-cell"><span class="grade-pill" style="${(isAbsent || isExcluded) ? 'background:var(--black-3);color:var(--text-3);' : ''}">${(isAbsent || isExcluded) ? '-' : grade}</span></td>
-      <td><button class="gb-flag absent ${isAbsent ? 'active' : ''}" type="button" onclick="gbToggleFlag('${escapeHtml(student.id)}','absent',${isAbsent ? 'false' : 'true'})" ${isExcluded ? 'disabled' : ''}><span></span>${isAbsent ? 'Unmark' : 'Absent'}</button></td>
-      <td><button class="gb-flag exclude ${isExcluded ? 'active' : ''}" type="button" onclick="gbToggleFlag('${escapeHtml(student.id)}','excluded',${isExcluded ? 'false' : 'true'})"><span></span>${isExcluded ? 'Include' : 'Exclude'}</button></td>
+      <td><button class="gb-flag absent ${isAbsent ? 'active' : ''}" type="button" onclick="gbToggleFlag(${jsArg(student.id)},'absent',${isAbsent ? 'false' : 'true'})" ${isExcluded ? 'disabled' : ''}><span></span>${isAbsent ? 'Unmark' : 'Absent'}</button></td>
+      <td><button class="gb-flag exclude ${isExcluded ? 'active' : ''}" type="button" onclick="gbToggleFlag(${jsArg(student.id)},'excluded',${isExcluded ? 'false' : 'true'})"><span></span>${isExcluded ? 'Include' : 'Exclude'}</button></td>
     </tr>`;
   }).join('');
   document.getElementById('gb-results').innerHTML = `<div class="card">
@@ -1415,9 +1721,9 @@ function cogRender(ctx, examType) {
   const rows = students.map(student => {
     const r = ratings[student.id];
     return `<tr>
-      <td><div class="stu-cell"><span class="stu-av">${escapeHtml(student.initials)}</span><div><div class="stu-full">${escapeHtml(student.name)}</div><div class="stu-id">${escapeHtml(student.id)}</div></div></div></td>
+      <td><div class="stu-cell">${pupilAvatar(student)}<div><div class="stu-full">${escapeHtml(student.name)}</div><div class="stu-id">${escapeHtml(student.id)}</div></div></div></td>
       <td>${r ? `<span class="chip-green">Rated - ${escapeHtml(r.updatedAt)}</span>` : '<span class="chip-gray">Not Rated</span>'}</td>
-      <td class="act-cell"><button class="row-open-btn" onclick="cogOpenModal('${escapeHtml(ctx.classCode)}','${escapeHtml(examType)}','${escapeHtml(student.id)}')">Rate</button></td>
+      <td class="act-cell"><button class="row-open-btn" onclick="cogOpenModal(${jsArg(ctx.classCode)},${jsArg(examType)},${jsArg(student.id)})">Rate</button></td>
     </tr>`;
   }).join('');
   document.getElementById('cog-results').innerHTML = `<div class="card">
@@ -1506,41 +1812,203 @@ async function cogSave() {
   }
 }
 
+// ── ATTENDANCE (class teachers only) ──
+// The class teacher types each pupil's days absent for mid-term or end of
+// term; the report sheet prints them. Saving only writes attendance.
+const attState = { students: [], loaded: null, dirty: false };
+
+function attInit() {
+  const classSel = document.getElementById('att-class');
+  const current = classSel.value;
+  const classes = classTeacherClasses();
+  classSel.innerHTML = classes.map(c => `<option value="${escapeHtml(c.code)}">${escapeHtml(c.label || c.code)}</option>`).join('');
+  if (classes.some(c => c.code === current)) classSel.value = current;
+  if (!attState.loaded) attLoad();
+}
+
+async function attLoad() {
+  const classCode = document.getElementById('att-class').value;
+  const examType = document.getElementById('att-exam').value;
+  const card = document.getElementById('att-card');
+  const empty = document.getElementById('att-empty');
+  if (attState.dirty && !confirm('Your changes are not saved yet. Leave them?')) {
+    if (attState.loaded) {
+      document.getElementById('att-class').value = attState.loaded.classCode;
+      document.getElementById('att-exam').value = attState.loaded.examType;
+    }
+    return;
+  }
+  attState.dirty = false;
+  attState.loaded = null;
+  card.style.display = 'none';
+  document.getElementById('att-days-box').style.display = 'none';
+  if (!classCode) { empty.textContent = 'Only class teachers fill in attendance. You are not a class teacher for any class yet.'; return; }
+  empty.textContent = 'Loading…';
+  try {
+    const q = new URLSearchParams({ classCode, examType });
+    const data = await apiFetch(`/api/teacher/attendance-summary?${q}`);
+    attState.students = data.students || [];
+    if (!attState.students.length) { empty.textContent = 'There are no pupils in this class yet.'; return; }
+    attState.loaded = { classCode, examType };
+    const saved = new Map((data.saved || []).map(r => [r.studentId, r]));
+    const savedDays = (data.saved || [])[0]?.schoolDays;
+    document.getElementById('att-days').value = savedDays || data.suggestedSchoolDays || '';
+    attState.daysNote = savedDays
+      ? 'This is the number you saved before. Change it if it is wrong.'
+      : data.suggestedSchoolDays
+        ? `Filled in from the school calendar (${examType === 'Final Exam' ? 'the whole term' : 'term start to today'}). Change it if it is wrong.`
+        : '';
+    document.getElementById('att-days-box').style.display = '';
+    document.getElementById('att-tbody').innerHTML = attState.students.map((s, i) => `<tr>
+      <td>${i + 1}</td>
+      <td style="font-weight:500;">${escapeHtml(s.name)}${s.classArmName ? ` <span style="color:var(--text-3);font-size:11px;">${escapeHtml(s.classArmName)}</span>` : ''}</td>
+      <td style="text-align:center;"><input type="text" inputmode="numeric" autocomplete="off" class="ctrl-select att-absent score-field" data-col="absent" data-id="${escapeHtml(s.id)}" value="${saved.get(s.id)?.daysAbsent ?? 0}" style="width:70px;text-align:center;" aria-label="Days absent for ${escapeHtml(s.name)}" oninput="attCalc();attMarkDirty()"></td>
+      <td style="text-align:center;" class="att-present"></td>
+      <td style="text-align:center;font-weight:600;" class="att-pct"></td>
+    </tr>`).join('');
+    const classLabel = document.getElementById('att-class').selectedOptions[0]?.textContent || classCode;
+    document.getElementById('att-title').textContent = `${classLabel} · ${examType === 'Final Exam' ? 'End of term' : 'Mid-term'}`;
+    document.getElementById('att-status').textContent = saved.size ? `Saved before for ${saved.size} of ${attState.students.length} pupils.` : 'Not saved yet.';
+    attCalc();
+    empty.textContent = '';
+    card.style.display = '';
+  } catch (err) {
+    empty.textContent = err.message;
+  }
+}
+
+function attCalc() {
+  const days = Math.max(0, Math.round(Number(document.getElementById('att-days').value) || 0));
+  // with no "days school opened" nothing can be worked out: say so loudly
+  document.getElementById('att-days-box').classList.toggle('att-missing', !days);
+  document.getElementById('att-days-note').textContent = days
+    ? (attState.daysNote || 'Days present and the percentage are worked out from this number.')
+    : 'Type the days school opened first. Days present and the percentage fill in from it.';
+  document.querySelectorAll('#att-tbody tr').forEach(row => {
+    const box = row.querySelector('.att-absent');
+    if (days) box.dataset.max = days; else delete box.dataset.max;
+    const absent = Math.max(0, Math.round(Number(box.value) || 0));
+    box.style.borderColor = days && absent > days ? 'var(--red)' : '';
+    const present = Math.max(0, days - absent);
+    const pct = days ? Math.round((present / days) * 100) : 0;
+    const presentEl = row.querySelector('.att-present');
+    presentEl.textContent = days ? present : 'Type days school opened';
+    presentEl.style.color = days ? '' : 'var(--amber)';
+    presentEl.style.fontSize = days ? '' : '11.5px';
+    const pctEl = row.querySelector('.att-pct');
+    pctEl.textContent = days ? `${pct}%` : '-';
+    pctEl.style.color = !days ? '' : pct >= 90 ? 'var(--green)' : pct >= 75 ? '' : 'var(--red)';
+  });
+}
+
+function attMarkDirty() {
+  attState.dirty = true;
+  document.getElementById('att-status').textContent = 'Changes not saved yet.';
+}
+
+async function attSave() {
+  const loaded = attState.loaded;
+  if (!loaded) return showToast('Choose a class first');
+  const schoolDays = Number(document.getElementById('att-days').value);
+  if (!Number.isInteger(schoolDays) || schoolDays < 1) return showToast('Type how many days school opened');
+  const records = [...document.querySelectorAll('#att-tbody .att-absent')].map(el => ({ studentId: el.dataset.id, daysAbsent: Number(el.value || 0) }));
+  const bad = records.find(r => !Number.isInteger(r.daysAbsent) || r.daysAbsent < 0 || r.daysAbsent > schoolDays);
+  if (bad) return showToast(`Days absent must be a whole number from 0 to ${schoolDays}`);
+  const btn = document.getElementById('att-save');
+  btn.disabled = true;
+  try {
+    const data = await apiFetch('/api/teacher/attendance-summary', { method: 'POST', body: JSON.stringify({ ...loaded, schoolDays, records }) });
+    attState.dirty = false;
+    document.getElementById('att-status').textContent = `Saved for ${data.saved} pupils.`;
+    attState.daysNote = 'Saved. These numbers will print on the report sheets.';
+    attCalc();
+    showToast('Attendance saved', 'success');
+  } catch (err) {
+    showToast(err.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 const TAB_META = {
-  dashboard: { title: 'Dashboard', sub: 'Wednesday, 13 May 2026' },
+  reviewResults: { title: 'Review Results', sub: 'Your class broadsheet (read-only)' },
+  classComments: { title: 'Class Comments', sub: "Class teacher's comments" },
+  classSheets: { title: 'Result Sheets', sub: 'Every pupil in your class' },
+  profile: { title: 'My Profile', sub: 'Your account' },
+  dashboard: { title: 'Dashboard', get sub() { return new Date().toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }); } },
   students: { title: 'Students', sub: 'Class Roster' },
+  attendance: { title: 'Attendance', sub: 'Days absent for your class' },
   results: { title: 'Results Entry', sub: 'Enter Examination Scores' },
   published: { title: 'Published Results', sub: 'Saved Exam Records' },
   studentResultChecker: { title: 'Student Result Checker', sub: 'Look Up a Published Result' },
   classResultChecker: { title: 'Class Result Checker', sub: 'Class Publication Status' },
   resultsGradebook: { title: 'Results Grade Book', sub: 'Review, Mark Absent / Exclude' },
   cognitiveSkills: { title: 'Cognitive Skills Assessment', sub: 'Affective & Psychomotor Ratings' },
+  cbtQuestions: { title: 'My CBT Questions', sub: 'Add questions for your classes and subjects' },
   cbtGradebook: { title: 'CBT Grade Book', sub: 'Computer-Based Test Scores' },
   dailyGradebook: { title: 'Daily Grade Book', sub: 'Day-to-Day Scoring' },
   announcements: { title: 'Announcements', sub: 'School Notices' },
+  settings: { title: 'Settings', sub: 'My Signature' },
 };
+
+// Keep the open page in the address (…#tabName) so a refresh reopens it with
+// its menu item highlighted — the user always sees where they are.
+function rememberTab(tab) {
+  // each page opened is a step the browser's Back button returns to
+  if (location.hash !== `#${tab}`) history[fromHistory ? 'replaceState' : 'pushState'](null, '', `${location.pathname}${location.search}#${tab}`);
+  document.querySelector('.user-pill')?.classList.toggle('pill-active', tab === 'profile');
+}
+
+// Brought back from the browser's memory (Back/Forward): load it afresh, which
+// sends a signed-out visitor to sign-in instead of showing the saved page
+window.addEventListener('pageshow', e => { if (e.persisted) location.reload(); });
+
+// Back / Forward: reopen the page named in the address (none: the dashboard)
+let fromHistory = false;
+window.addEventListener('popstate', () => {
+  fromHistory = true;
+  try {
+    if (location.hash) restoreTabFromUrl();
+    else switchTab('dashboard', document.querySelector(`[data-tab="dashboard"], .nav-item[onclick*="switchTab('dashboard'"]`));
+  } finally { fromHistory = false; }
+});
+
+function restoreTabFromUrl() {
+  const tab = location.hash.slice(1);
+  if (!/^[A-Za-z]+$/.test(tab) || !document.getElementById(`tab-${tab}`)) return false;
+  if (tab === 'classSheets' && bootstrapClassSheetsLink()) return true;
+  const trigger = teacherNavItem(tab);
+  if (trigger && trigger.style.display === 'none') return false;
+  switchTab(tab, trigger);
+  return true;
+}
 
 function switchTab(tab, trigger) {
   document.querySelectorAll('.tab-panel').forEach(p => p.classList.remove('active'));
   document.querySelectorAll('.nav-item').forEach(n => n.classList.remove('active'));
   document.getElementById(`tab-${tab}`).classList.add('active');
   if (trigger) trigger.classList.add('active');
+  rememberTab(tab);
   const meta = TAB_META[tab] || {};
   document.getElementById('topbar-title').textContent = meta.title || tab;
   document.getElementById('topbar-sub').textContent = meta.sub || '';
+  if (tab === 'attendance') attInit();
   if (tab === 'published') renderPublished();
   if (tab === 'studentResultChecker') srcInit();
   if (tab === 'classResultChecker') crcInit();
   if (tab === 'resultsGradebook') gbInit();
   if (tab === 'cognitiveSkills') cogInit();
+  if (tab === 'cbtQuestions') cbtqInit();
+  if (tab === 'cbtGradebook') cbtgbInit();
+  if (tab === 'reviewResults') rvInit();
+  if (tab === 'classComments') ccInit();
+  if (tab === 'profile') profileInit();
+  if (tab === 'settings') settingsInit();
 }
 
+// The whole menu (and its submenus) shows the moment it opens: no item-by-item flow-in
 function mobStaggerItems(sidebar) {
-  var els = Array.from(sidebar.querySelectorAll('.sidebar-logo,.user-pill,.nav-item'));
-  els.forEach(function(el) { el.style.opacity = '0'; el.style.animation = 'none'; });
-  els.forEach(function(el, i) {
-    el.style.animation = 'mobNavIn 0.38s cubic-bezier(0.4,0,0.2,1) ' + (120 + i * 48) + 'ms both';
-  });
+  mobClearStagger(sidebar);
 }
 function mobClearStagger(sidebar) {
   sidebar.querySelectorAll('.sidebar-logo,.user-pill,.nav-item').forEach(function(el) {
@@ -1552,29 +2020,63 @@ function deskToggleSidebar() {
   document.body.classList.toggle('sidebar-collapsed');
 }
 
-function openAccountSettings() {
+
+
+
+
+
+// ── PROFILE PAGE ──
+function renderUserAvatar(el, u) {
+  if (!el) return;
+  if (u?.photoPath) el.innerHTML = `<img src="/${escapeHtml(u.photoPath)}" alt="">`;
+  else el.textContent = u?.initials || '';
+}
+
+function fmtProfileDate(iso) {
+  if (!iso) return '';
+  const d = new Date(iso + 'T00:00:00');
+  return isNaN(d) ? iso : d.toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' });
+}
+
+function profileInit() {
   const u = state.user || {};
-  document.getElementById('as-avatar').textContent = u.initials || '';
+  renderUserAvatar(document.getElementById('as-avatar'), u);
   document.getElementById('as-name').textContent = u.name || '';
-  document.getElementById('as-role').textContent = u.role === 'teacher' ? 'Teacher' : (u.role || '');
-  document.getElementById('as-email').value = u.email || '';
+  document.getElementById('as-role').textContent = u.teacherType ? u.teacherType.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase()) : 'Teacher';
+  const rows = [
+    ['Name', u.name],
+    ['Date of Birth', fmtProfileDate(u.dob)],
+    ['Gender', u.gender],
+    ['Religion', u.religion],
+    ['Blood Group', u.bloodGroup],
+    ['Phone', u.phone],
+    ['Email', u.email],
+    ['Address', u.address],
+    ['Staff No.', u.id],
+    ['Date of Appointment', fmtProfileDate(u.dateOfAppointment)],
+    ['Designation', u.teacherType ? u.teacherType.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase()) : 'Teacher'],
+  ];
+  document.getElementById('as-info-table').innerHTML = rows.map(([k, v]) =>
+    `<div class="as-info-row"><span class="as-info-key">${k}</span><span class="as-info-val">${escapeHtml(String(v || '—'))}</span></div>`
+  ).join('');
+
+  renderUserAvatar(document.getElementById('pf-photo-preview'), u);
+  document.getElementById('pf-photo-file').value = '';
+  document.getElementById('pf-name').value = u.name || '';
+  document.getElementById('pf-dob').value = u.dob || '';
+  document.getElementById('pf-doa').value = u.dateOfAppointment || '';
+  document.getElementById('pf-gender').value = u.gender || '';
+  document.getElementById('pf-religion').value = u.religion || '';
+  document.getElementById('pf-blood').value = u.bloodGroup || '';
+  document.getElementById('pf-phone').value = u.phone || '';
+  document.getElementById('pf-email').value = u.email || '';
+  document.getElementById('pf-address').value = u.address || '';
+  document.getElementById('pf-sig-pointer').style.display = classTeacherClasses().length ? '' : 'none';
+
   document.getElementById('as-pw-current').value = '';
   document.getElementById('as-pw-new').value = '';
   document.getElementById('as-pw-confirm').value = '';
-
-  const rows = [['Staff ID', u.id || '—'], ['Role', u.role === 'teacher' ? 'Teacher' : (u.role || '—')]];
-  if (u.teacherType) rows.push(['Type', u.teacherType.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase())]);
-  rows.push(['Email', u.email || 'Not set']);
-  document.getElementById('as-info-table').innerHTML = rows.map(([k, v]) =>
-    `<div class="as-info-row"><span class="as-info-key">${k}</span><span class="as-info-val">${escapeHtml(String(v))}</span></div>`
-  ).join('');
-
   switchAsTab('view', document.getElementById('as-tab-view'));
-  document.getElementById('account-settings-modal').style.display = 'flex';
-}
-
-function closeAccountSettings() {
-  document.getElementById('account-settings-modal').style.display = 'none';
 }
 
 function switchAsTab(tab, btn) {
@@ -1582,6 +2084,68 @@ function switchAsTab(tab, btn) {
   document.querySelectorAll('.as-panel').forEach(p => p.classList.remove('active'));
   if (btn) btn.classList.add('active');
   document.getElementById(`as-panel-${tab}`).classList.add('active');
+}
+
+async function previewProfilePhoto() {
+  const dataUrl = await photoInputToDataUrl('pf-photo-file');
+  const el = document.getElementById('pf-photo-preview');
+  if (dataUrl) el.innerHTML = `<img src="${dataUrl}" alt="">`;
+  else renderUserAvatar(el, state.user);
+}
+
+function sigSaved(path) {
+  state.user.signaturePath = path;
+  settingsInit();
+}
+
+// Settings → My Signature (class teachers): current signature, a fresh pad,
+// and how it prints on the result sheet
+function settingsInit() {
+  const u = state.user || {};
+  const isClassTeacher = classTeacherClasses().length > 0;
+  document.getElementById('sig-section').style.display = isClassTeacher ? '' : 'none';
+  document.getElementById('sig-not-class-teacher').style.display = isClassTeacher ? 'none' : '';
+  const sig = document.getElementById('as-sig-preview');
+  if (u.signaturePath) { sig.src = '/' + u.signaturePath; sig.style.display = ''; }
+  else sig.style.display = 'none';
+  document.getElementById('sig-none').style.display = u.signaturePath ? 'none' : '';
+  const preview = document.getElementById('sig-print-preview');
+  preview.innerHTML = isClassTeacher ? `<div class="field-label">How it prints on your class's result sheets</div>
+    <div class="sig-print-line"><span><em>Form Teacher :</em> ${escapeHtml(String(u.name || '').toUpperCase())}</span><span><em>Form Teacher's Signature :</em> ${u.signaturePath ? `<img src="/${escapeHtml(u.signaturePath)}" alt="">` : '<span class="en-hint">(none yet)</span>'}</span></div>` : '';
+  sigInit();
+}
+
+async function saveProfile(btn) {
+  const val = id => document.getElementById(id)?.value.trim() || '';
+  btn.disabled = true;
+  try {
+    const body = {
+      name: val('pf-name'),
+      dob: val('pf-dob'),
+      dateOfAppointment: val('pf-doa'),
+      gender: val('pf-gender'),
+      religion: val('pf-religion'),
+      bloodGroup: val('pf-blood'),
+      phone: val('pf-phone'),
+      email: val('pf-email'),
+      address: val('pf-address'),
+      photoDataUrl: await photoInputToDataUrl('pf-photo-file'),
+    };
+    if (body.email.toLowerCase() !== String(state.user?.email || '').toLowerCase()) {
+      body.currentPassword = await askCurrentPassword('Your email receives your password reset links, so changing it needs your current password.');
+      if (!body.currentPassword) return;
+    }
+    const data = await apiFetch('/api/account/profile', { method: 'PUT', body: JSON.stringify(body) });
+    state.user = data.user;
+    renderUserAvatar(document.getElementById('t-avatar'), data.user);
+    document.getElementById('t-name').textContent = data.user.name;
+    profileInit();
+    showToast('Profile updated');
+  } catch (err) {
+    showToast(err.message);
+  } finally {
+    btn.disabled = false;
+  }
 }
 
 function toggleAsPw(inputId, btn) {
@@ -1593,16 +2157,6 @@ function toggleAsPw(inputId, btn) {
     : '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2 2l12 12"/><path d="M1 8s2.5-4.5 7-4.5c1.1 0 2.1.25 3 .65M15 8s-1 1.8-2.9 3.15M9.4 9.4a2 2 0 0 1-2.8-2.8"/></svg>';
 }
 
-async function saveAccountEmail() {
-  const email = document.getElementById('as-email').value.trim();
-  try {
-    const data = await apiFetch('/api/account', { method: 'PUT', body: JSON.stringify({ email }) });
-    state.user = data.user;
-    showToast('Email updated');
-  } catch (err) {
-    showToast(err.message);
-  }
-}
 
 async function changeAccountPassword() {
   const currentPassword = document.getElementById('as-pw-current').value;
@@ -1662,7 +2216,589 @@ async function signOut() {
   await fetch('/api/logout', { method: 'POST' }).catch(() => {});
   localStorage.removeItem('ls_user_id');
   localStorage.removeItem('ls_user_role');
-  window.location.href = 'index.html';
+  // replace: Forward after signing out can't reopen the account
+  window.location.replace('/signin');
 }
 
-init();
+// ── MY CBT QUESTIONS ──
+let _cbtqContext = [];
+let _cbtqQuestions = [];
+let _cbtqEditingId = null;
+
+let _cbtgbSchedules = [];
+
+async function cbtgbInit() {
+  const select = document.getElementById('cbtgb-context');
+  const contexts = state.contexts || [];
+  if (!select) return;
+  if (!contexts.length) {
+    select.innerHTML = '<option value="">No assigned subjects</option>';
+    document.getElementById('cbtgb-tbody').innerHTML = '<tr><td colspan="4" style="padding:20px;color:var(--text-3);">Ask the admin to assign you to a class or subject first.</td></tr>';
+    return;
+  }
+  const previous = select.value;
+  select.innerHTML = contexts.map((ctx, i) => '<option value="' + i + '">' + escapeHtml(ctx.classLabel) + ' — ' + escapeHtml(ctx.subjectName) + '</option>').join('');
+  if (previous && contexts[previous]) select.value = previous;
+  await cbtgbLoad();
+}
+
+function cbtgbCurrentContext() {
+  const index = Number(document.getElementById('cbtgb-context')?.value);
+  return (state.contexts || [])[index] || null;
+}
+
+function cbtgbCurrentSchedule() {
+  const id = Number(document.getElementById('cbtgb-schedule')?.value);
+  return _cbtgbSchedules.find(schedule => Number(schedule.scheduleSubjectId) === id) || null;
+}
+
+async function cbtgbLoad() {
+  const context = cbtgbCurrentContext();
+  const scheduleSelect = document.getElementById('cbtgb-schedule');
+  const tbody = document.getElementById('cbtgb-tbody');
+  const upload = document.getElementById('cbtgb-upload');
+  if (!context) return;
+  scheduleSelect.innerHTML = '<option value="">Loading schedules...</option>';
+  tbody.innerHTML = '<tr><td colspan="4" style="padding:20px;color:var(--text-3);">Loading CBT scores...</td></tr>';
+  upload.disabled = true;
+  try {
+    const data = await apiFetch('/api/teacher/cbt/gradebook?classCode=' + encodeURIComponent(context.classCode) + '&subjectId=' + encodeURIComponent(context.subjectId));
+    _cbtgbSchedules = data.schedules || [];
+    scheduleSelect.innerHTML = _cbtgbSchedules.length
+      ? '<option value="">Select a schedule...</option>' + _cbtgbSchedules.map(item =>
+        '<option value="' + item.scheduleSubjectId + '">' + escapeHtml(item.scheduleTitle) + ' · ' + escapeHtml(item.examDate || item.sessionLabel || 'No date') + '</option>'
+      ).join('')
+      : '<option value="">No CBT schedules for this subject</option>';
+    cbtgbRender();
+  } catch (err) {
+    scheduleSelect.innerHTML = '<option value="">Could not load schedules</option>';
+    tbody.innerHTML = '<tr><td colspan="4" style="padding:20px;color:var(--red);">' + escapeHtml(err.message) + '</td></tr>';
+  }
+}
+
+function cbtgbRender() {
+  const schedule = cbtgbCurrentSchedule();
+  const tbody = document.getElementById('cbtgb-tbody');
+  const summary = document.getElementById('cbtgb-summary');
+  const upload = document.getElementById('cbtgb-upload');
+  if (!schedule) {
+    summary.textContent = '';
+    upload.disabled = true;
+    tbody.innerHTML = '<tr><td colspan="4" style="padding:20px;color:var(--text-3);">' +
+      (_cbtgbSchedules.length ? 'Choose a CBT schedule to review scores.' : 'No scheduled CBTs are available for this class and subject.') + '</td></tr>';
+    return;
+  }
+  const scores = schedule.scores || [];
+  summary.textContent = schedule.scheduleTitle + ' · ' + scores.length + ' student score' + (scores.length === 1 ? '' : 's') + (schedule.examDate ? ' · ' + schedule.examDate : '');
+  upload.disabled = !scores.length;
+  tbody.innerHTML = scores.length ? scores.map((score, i) =>
+    '<tr><td>' + (i + 1) + '</td><td><strong>' + escapeHtml(score.studentName) + '</strong><div style="font-size:10px;color:var(--text-3);">' + escapeHtml(score.studentId) + '</div></td>' +
+    '<td>' + escapeHtml(String(score.score)) + ' / ' + escapeHtml(String(score.totalMarks)) + '</td>' +
+    '<td>' + (score.questionsAttempted == null ? '-' : escapeHtml(String(score.questionsAttempted)) + (score.questionsPresented == null ? '' : ' / ' + escapeHtml(String(score.questionsPresented)))) + '</td></tr>'
+  ).join('') : '<tr><td colspan="4" style="padding:20px;color:var(--text-3);">No scores have been submitted for this CBT yet.</td></tr>';
+}
+
+async function cbtgbUpload() {
+  const schedule = cbtgbCurrentSchedule();
+  if (!schedule || !(schedule.scores || []).length) return showToast('Choose a CBT with submitted scores');
+  const examType = document.getElementById('cbtgb-exam').value;
+  if (!await uiConfirm('Upload ' + schedule.scores.length + ' CBT score(s) to ' + examType + '? This updates the exam score while preserving each student’s CA score.')) return;
+  try {
+    const data = await apiFetch('/api/teacher/cbt/scores/upload-to-gradebook', {
+      method: 'POST',
+      body: JSON.stringify({ scheduleSubjectId: schedule.scheduleSubjectId, examType }),
+    });
+    showToast(data.uploaded + ' CBT score(s) uploaded to Results');
+    await refreshAllResults();
+  } catch (err) {
+    showToast(err.message, 'warn');
+  }
+}
+
+// ── Question banks: a session, a term and an exam (Mid-Term Exam / Final Exam) ──
+let _cbtqBanks = null;
+
+// Fills one set of Session / Term / Exam pickers (ids prefix-session, -term, -exam).
+// withAll adds "All" choices, for the list filter.
+function cbtqFillBankPickers(prefix, value = {}, withAll = false) {
+  const banks = _cbtqBanks || { terms: [], examTypes: ['Mid-Term Exam', 'Final Exam'] };
+  const sessions = [...new Set(banks.terms.map(t => t.sessionLabel))];
+  if (value.sessionLabel && !sessions.includes(value.sessionLabel)) sessions.unshift(value.sessionLabel);
+  const sessSel = document.getElementById(`${prefix}-session`);
+  sessSel.innerHTML = (withAll ? '<option value="">All Sessions</option>' : '') +
+    sessions.map(s => `<option value="${escapeHtml(s)}">${escapeHtml(s)}</option>`).join('');
+  sessSel.value = value.sessionLabel ?? (withAll ? '' : sessions[0] || '');
+  cbtqFillTermPicker(prefix, value.termLabel, withAll);
+  const examSel = document.getElementById(`${prefix}-exam`);
+  examSel.innerHTML = (withAll ? '<option value="">Mid-Term and Final</option>' : '') +
+    banks.examTypes.map(t => `<option value="${escapeHtml(t)}">${escapeHtml(t)}</option>`).join('');
+  examSel.value = value.examType ?? (withAll ? '' : banks.examTypes[0]);
+}
+function cbtqFillTermPicker(prefix, termLabel, withAll) {
+  const session = document.getElementById(`${prefix}-session`).value;
+  const terms = [...new Set((_cbtqBanks?.terms || []).filter(t => !session || t.sessionLabel === session).map(t => t.termLabel))].sort();
+  if (termLabel && !terms.includes(termLabel)) terms.push(termLabel);
+  const termSel = document.getElementById(`${prefix}-term`);
+  termSel.innerHTML = (withAll ? '<option value="">All Terms</option>' : '') +
+    terms.map(t => `<option value="${escapeHtml(t)}">${escapeHtml(t)}</option>`).join('');
+  termSel.value = termLabel && terms.includes(termLabel) ? termLabel : (withAll ? '' : terms[0] || '');
+}
+function cbtqPickedBank(prefix) {
+  return {
+    sessionLabel: document.getElementById(`${prefix}-session`).value,
+    termLabel: document.getElementById(`${prefix}-term`).value,
+    examType: document.getElementById(`${prefix}-exam`).value,
+  };
+}
+const cbtqBankText = b => [b.sessionLabel, b.termLabel, b.examType].filter(Boolean).join(' · ');
+const cbtqBankComplete = b => !!(b.sessionLabel && b.termLabel && b.examType);
+function cbtqBankPickerChanged(prefix) {
+  cbtqFillTermPicker(prefix, document.getElementById(`${prefix}-term`).value, prefix === 'cbtq-f');
+  if (prefix === 'cbtq-f') cbtqLoadQuestions();
+}
+// New questions go into the bank the list shows; where it shows "All", this term's mid-term
+function cbtqDefaultBank() {
+  const f = cbtqPickedBank('cbtq-f');
+  return {
+    sessionLabel: f.sessionLabel || _cbtqBanks?.current?.sessionLabel,
+    termLabel: f.termLabel || _cbtqBanks?.current?.termLabel,
+    examType: f.examType || 'Mid-Term Exam',
+  };
+}
+
+async function cbtqInit() {
+  if (!_cbtqBanks) {
+    try {
+      _cbtqBanks = await apiFetch('/api/cbt/question-banks');
+      // opens on this term's banks (mid-term and final); choose "All" to see every term
+      cbtqFillBankPickers('cbtq-f', { sessionLabel: _cbtqBanks.current?.sessionLabel || '', termLabel: _cbtqBanks.current?.termLabel || '', examType: '' }, true);
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+  try {
+    const data = await apiFetch('/api/teacher/cbt/context');
+    _cbtqContext = data.context || [];
+    const sel = document.getElementById('cbtq-context');
+    if (!_cbtqContext.length) {
+      sel.innerHTML = '<option value="">No classes/subjects assigned to you yet</option>';
+      document.getElementById('cbtq-assignment-summary').textContent = 'No class and subject assignments are available for your teacher account.';
+      document.getElementById('cbtq-list').innerHTML = '<div style="padding:20px;color:var(--text-3);">You have no class/subject assignments yet — ask the admin to assign you first.</div>';
+      return;
+    }
+    const previous = sel.value;
+    const groups = new Map();
+    _cbtqContext.forEach((context, index) => {
+      if (!groups.has(context.classCode)) groups.set(context.classCode, { label: context.classLabel, options: [] });
+      groups.get(context.classCode).options.push(`<option value="${index}">${escapeHtml(context.subjectName)}</option>`);
+    });
+    sel.innerHTML = [...groups.values()].map(group =>
+      `<optgroup label="${escapeHtml(group.label)}">${group.options.join('')}</optgroup>`
+    ).join('');
+    if (previous && _cbtqContext[previous]) sel.value = previous;
+    cbtqContextChanged();
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+function cbtqCurrentContext() {
+  const idx = Number(document.getElementById('cbtq-context').value);
+  return _cbtqContext[idx];
+}
+
+function cbtqContextChanged() {
+  const ctx = cbtqCurrentContext();
+  const summary = document.getElementById('cbtq-assignment-summary');
+  if (summary) summary.textContent = ctx ? `Class: ${ctx.classLabel} · Subject: ${ctx.subjectName}` : 'Choose one of your assigned classes and subjects.';
+  cbtqLoadQuestions();
+}
+
+function cbtqContextLabel(ctx = cbtqCurrentContext()) {
+  return ctx ? `${ctx.classLabel} — ${ctx.subjectName}` : '';
+}
+
+async function cbtqLoadQuestions() {
+  const ctx = cbtqCurrentContext();
+  const list = document.getElementById('cbtq-list');
+  document.getElementById('cbtq-summary').textContent = '';
+  if (!ctx) { list.innerHTML = '<div style="padding:20px;color:var(--text-3);">Choose a class/subject above.</div>'; return; }
+  list.innerHTML = '<div style="padding:20px;color:var(--text-3);">Loading…</div>';
+  try {
+    const params = new URLSearchParams({ classCode: ctx.classCode, subjectId: ctx.subjectId, ...cbtqPickedBank('cbtq-f') });
+    const data = await apiFetch(`/api/teacher/cbt/questions?${params}`);
+    // oldest first, so numbering follows the order the paper was written in
+    _cbtqQuestions = (data.questions || []).slice().reverse();
+    cbtqRenderList();
+  } catch (err) {
+    list.innerHTML = `<div style="padding:20px;color:var(--red);">${escapeHtml(err.message)}</div>`;
+  }
+}
+
+function cbtqRenderList() {
+  const list = document.getElementById('cbtq-list');
+  const totalMarks = _cbtqQuestions.reduce((sum, q) => sum + (Number(q.marks) || 0), 0);
+  document.getElementById('cbtq-summary').textContent = _cbtqQuestions.length
+    ? `${_cbtqQuestions.length} question${_cbtqQuestions.length === 1 ? '' : 's'} · ${totalMarks} mark${totalMarks === 1 ? '' : 's'}`
+    : '';
+  if (!_cbtqQuestions.length) {
+    const bank = cbtqBankText(cbtqPickedBank('cbtq-f'));
+    list.innerHTML = `<div class="cbtq-empty">No questions yet for this class/subject${bank ? ` in ${escapeHtml(bank)}` : ''}.<br>
+      <button class="post-btn" onclick="cbtqOpenModal()">&#xff0b; Add a Question</button>
+      <button class="post-btn cbtq-bulk-btn" onclick="cbtqOpenBulk()">Add Many Questions</button></div>`;
+    return;
+  }
+  list.innerHTML = _cbtqQuestions.map((q, i) => {
+    // Any question in an assigned class/subject is editable, whoever added it
+    const credit = q.isMine ? '' : `<span style="font-size:11px;color:var(--text-3);margin-left:8px;">Added by ${escapeHtml(q.createdByName || 'someone else')}</span>`;
+    const actions = `<button class="post-btn" style="padding:4px 10px;font-size:11px;" onclick="cbtqOpenModal(${q.id})">Edit</button>
+         <button class="del-btn" style="padding:4px 10px;font-size:11px;" onclick="cbtqDeleteQuestion(${q.id})">Delete</button>${credit}`;
+    return `<div class="cbtq-item">
+      <div class="cbtq-item-head"><input type="checkbox" class="cbtq-pick" value="${q.id}" title="Tick to copy into another bank" style="margin-top:3px;"><span class="cbtq-num">${i + 1}</span><span class="cbtq-q">${escapeHtml(q.questionText)}</span><span class="cbtq-marks">${q.marks} mark${Number(q.marks) === 1 ? '' : 's'}</span></div>
+      <div class="cbtq-hint" style="margin:0 0 6px;">${escapeHtml(cbtqBankText(q))}${q.archived ? ' · Archived' : ''}</div>
+      <div class="cbtq-opts">${(q.options || []).map((o, j) =>
+        `<span class="cbtq-opt ${o.correct ? 'correct' : ''}">${String.fromCharCode(65 + j)}. ${escapeHtml(o.text)}${o.correct ? ' ✓' : ''}</span>`).join('')}</div>
+      <div>${actions}</div>
+    </div>`;
+  }).join('');
+}
+
+// ── One question at a time ──
+let _cbtqAddedThisSession = 0;
+
+function cbtqOptionRowHtml(text, correct) {
+  return `<div class="cbtq-opt-row ${correct ? 'correct' : ''}">
+    <button type="button" class="cbtq-letter" title="Mark as the correct answer" onclick="cbtqMarkCorrect(this)"></button>
+    <input class="field-input cbtq-opt-input" value="${escapeHtml(text || '')}" onkeydown="cbtqOptionKey(event, this)">
+    <button type="button" class="cbtq-remove" title="Remove this option" onclick="cbtqRemoveOption(this)">&#x2715;</button>
+  </div>`;
+}
+
+function cbtqRelabelOptions() {
+  const rows = [...document.querySelectorAll('#cbtq-options .cbtq-opt-row')];
+  rows.forEach((row, i) => {
+    const letter = String.fromCharCode(65 + i);
+    row.querySelector('.cbtq-letter').textContent = letter;
+    row.querySelector('.cbtq-opt-input').placeholder = `Option ${letter}`;
+    row.querySelector('.cbtq-remove').style.visibility = rows.length > 2 ? '' : 'hidden';
+  });
+  document.getElementById('cbtq-add-opt').style.display = rows.length >= 6 ? 'none' : '';
+}
+
+function cbtqAddOptionRow(text, correct) {
+  if (document.querySelectorAll('#cbtq-options .cbtq-opt-row').length >= 6) return;
+  document.getElementById('cbtq-options').insertAdjacentHTML('beforeend', cbtqOptionRowHtml(text, correct));
+  cbtqRelabelOptions();
+}
+
+function cbtqRemoveOption(btn) {
+  btn.closest('.cbtq-opt-row').remove();
+  cbtqRelabelOptions();
+}
+
+function cbtqMarkCorrect(btn) {
+  document.querySelectorAll('#cbtq-options .cbtq-opt-row').forEach(row => row.classList.toggle('correct', row === btn.closest('.cbtq-opt-row')));
+}
+
+// Enter in an option jumps to the next one (adding a row if needed)
+function cbtqOptionKey(e, input) {
+  if (e.key !== 'Enter' || e.ctrlKey || e.metaKey) return;
+  e.preventDefault();
+  const next = input.closest('.cbtq-opt-row').nextElementSibling;
+  if (next) next.querySelector('.cbtq-opt-input').focus();
+  else if (input.value.trim()) { cbtqAddOptionRow(); document.querySelector('#cbtq-options .cbtq-opt-row:last-child .cbtq-opt-input')?.focus(); }
+}
+
+function cbtqResetForm(keepMarks) {
+  document.getElementById('cbtq-text').value = '';
+  if (!keepMarks) document.getElementById('cbtq-marks').value = 1;
+  document.getElementById('cbtq-options').innerHTML = '';
+  for (let i = 0; i < 4; i++) cbtqAddOptionRow('', false);
+}
+
+function cbtqOpenModal(id) {
+  if (!cbtqCurrentContext()) return showToast('Choose a class/subject first');
+  _cbtqEditingId = id || null;
+  _cbtqAddedThisSession = 0;
+  document.getElementById('cbtq-added-note').style.display = 'none';
+  document.getElementById('cbtq-modal-title').textContent = id ? 'Edit Question' : `Add Question — ${cbtqContextLabel()}`;
+  document.getElementById('cbtq-save-next').style.display = id ? 'none' : '';
+  document.getElementById('cbtq-save-close').textContent = id ? 'Save Changes' : 'Save & Close';
+  const editing = id ? _cbtqQuestions.find(x => x.id === id) : null;
+  cbtqFillBankPickers('cbtq-b', editing
+    ? { sessionLabel: editing.sessionLabel, termLabel: editing.termLabel, examType: editing.examType }
+    : cbtqDefaultBank());
+  if (id) {
+    const q = editing;
+    if (!q) return;
+    document.getElementById('cbtq-text').value = q.questionText;
+    document.getElementById('cbtq-marks').value = q.marks;
+    document.getElementById('cbtq-options').innerHTML = '';
+    (q.options || []).forEach(o => cbtqAddOptionRow(o.text, o.correct));
+  } else {
+    cbtqResetForm(false);
+  }
+  document.getElementById('cbtq-modal').style.display = 'flex';
+  setTimeout(() => document.getElementById('cbtq-text').focus(), 50);
+}
+
+function cbtqCloseModal() {
+  document.getElementById('cbtq-modal').style.display = 'none';
+  if (_cbtqAddedThisSession) cbtqLoadQuestions();
+}
+
+async function cbtqSaveQuestion(addAnother) {
+  const ctx = cbtqCurrentContext();
+  const questionText = document.getElementById('cbtq-text').value.trim();
+  const marks = Number(document.getElementById('cbtq-marks').value) || 1;
+  const rows = Array.from(document.querySelectorAll('#cbtq-options .cbtq-opt-row'));
+  const options = rows.map(row => ({
+    text: row.querySelector('.cbtq-opt-input').value.trim(),
+    correct: row.classList.contains('correct'),
+  })).filter(o => o.text);
+
+  if (!questionText) { document.getElementById('cbtq-text').focus(); return showToast('Type the question first'); }
+  if (options.length < 2) return showToast('Fill in at least two answer options');
+  if (!options.some(o => o.correct)) return showToast('Tap the letter of the correct answer (it turns green)');
+
+  const bank = cbtqPickedBank('cbtq-b');
+  if (!cbtqBankComplete(bank)) return showToast('Choose the question bank (session, term and exam)');
+  const payload = { classCode: ctx.classCode, subjectId: ctx.subjectId, questionText, marks, options, ...bank };
+  const buttons = document.querySelectorAll('#cbtq-modal .post-btn');
+  buttons.forEach(b => { b.disabled = true; });
+  try {
+    if (_cbtqEditingId) {
+      await apiFetch(`/api/teacher/cbt/questions/${_cbtqEditingId}`, { method: 'PUT', body: JSON.stringify(payload) });
+      showToast('Question updated');
+      cbtqCloseModal();
+      cbtqLoadQuestions();
+      return;
+    }
+    await apiFetch('/api/teacher/cbt/questions', { method: 'POST', body: JSON.stringify(payload) });
+    _cbtqAddedThisSession++;
+    if (addAnother) {
+      cbtqResetForm(true);
+      const note = document.getElementById('cbtq-added-note');
+      note.textContent = `✓ Saved. ${_cbtqAddedThisSession} question${_cbtqAddedThisSession === 1 ? '' : 's'} added — type the next one.`;
+      note.style.display = '';
+      document.getElementById('cbtq-text').focus();
+    } else {
+      showToast(_cbtqAddedThisSession > 1 ? `${_cbtqAddedThisSession} questions added` : 'Question added');
+      cbtqCloseModal();
+    }
+  } catch (err) {
+    showToast(err.message);
+  } finally {
+    buttons.forEach(b => { b.disabled = false; });
+  }
+}
+
+document.addEventListener('keydown', e => {
+  if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && document.getElementById('cbtq-modal')?.style.display === 'flex') {
+    e.preventDefault();
+    cbtqSaveQuestion(!_cbtqEditingId);
+  }
+});
+
+async function cbtqDeleteQuestion(id) {
+  if (!await uiConfirm('Delete this question?')) return;
+  try {
+    await apiFetch(`/api/teacher/cbt/questions/${id}`, { method: 'DELETE' });
+    showToast('Question deleted');
+    cbtqLoadQuestions();
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+// ── Copy ticked questions into another bank (the originals stay) ──
+let _cbtqCopyIds = [];
+function cbtqOpenCopy() {
+  _cbtqCopyIds = [...document.querySelectorAll('.cbtq-pick:checked')].map(cb => Number(cb.value));
+  if (!_cbtqCopyIds.length) return showToast('Tick the questions you want to copy first');
+  const n = _cbtqCopyIds.length;
+  document.getElementById('cbtq-c-note').textContent =
+    `Copy ${n} question${n === 1 ? '' : 's'} into another bank of ${cbtqContextLabel()}. The originals stay where they are. Questions already in that bank are skipped.`;
+  cbtqFillBankPickers('cbtq-c', { sessionLabel: _cbtqBanks?.current?.sessionLabel, termLabel: _cbtqBanks?.current?.termLabel, examType: 'Final Exam' });
+  document.getElementById('cbtq-copy').style.display = 'flex';
+}
+function cbtqCloseCopy() { document.getElementById('cbtq-copy').style.display = 'none'; }
+async function cbtqSubmitCopy() {
+  const bank = cbtqPickedBank('cbtq-c');
+  if (!cbtqBankComplete(bank)) return showToast('Choose the session, term and exam');
+  const btn = document.getElementById('cbtq-c-save');
+  btn.disabled = true;
+  try {
+    const data = await apiFetch('/api/teacher/cbt/questions/copy', { method: 'POST', body: JSON.stringify({ ids: _cbtqCopyIds, ...bank }) });
+    showToast(`${data.copied} question${data.copied === 1 ? '' : 's'} copied to ${cbtqBankText(bank)}` + (data.skipped ? ` (${data.skipped} already there)` : ''));
+    cbtqCloseCopy();
+    cbtqLoadQuestions();
+  } catch (err) {
+    showToast(err.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+// ── Add many questions (paste / upload) ──
+let _cbtqBulkParsed = [];
+
+function cbtqOpenBulk() {
+  if (!cbtqCurrentContext()) return showToast('Choose a class/subject first');
+  document.getElementById('cbtq-bulk-ctx').textContent = cbtqContextLabel();
+  document.getElementById('cbtq-bulk-file').value = '';
+  document.getElementById('cbtq-bulk-file-note').textContent = '';
+  cbtqFillBankPickers('cbtq-bb', cbtqDefaultBank());
+  cbtqBulkParse();
+  document.getElementById('cbtq-bulk').style.display = 'flex';
+  setTimeout(() => document.getElementById('cbtq-bulk-text').focus(), 50);
+}
+
+function cbtqCloseBulk() {
+  document.getElementById('cbtq-bulk').style.display = 'none';
+}
+
+// Reads the simple format: a question line (optionally "1." / "Q1."), then
+// options "A. …" / "(b) …" / "c) …"; the correct one ends with "*" or is named
+// by an "Answer: B" line; "Marks: 2" sets marks; blank lines separate questions.
+function cbtqParseQuestions(text) {
+  const blocks = [];
+  let cur = null;
+  const start = () => { cur = { lines: [], options: [], answer: '', marks: 1, errors: [] }; blocks.push(cur); };
+  String(text || '').replace(/\r/g, '').split('\n').forEach(raw => {
+    const line = raw.replace(/ /g, ' ').trim();
+    if (!line) { if (cur) { if (cur.options.length) cur = null; else cur.closed = true; } return; }
+    const numbered = line.match(/^(?:Q(?:uestion)?\s*)?\d+\s*[.):]\s*(.+)$/i);
+    const option = line.match(/^\(?([A-Fa-f])\s*[.)]\s*(.+)$/);
+    const answer = line.match(/^(?:answer|ans|correct(?:\s+answer)?)\s*[:\-]\s*\(?([A-Fa-f])\)?\.?\s*$/i);
+    const marks = line.match(/^marks?\s*[:\-]\s*(\d+)\s*$/i);
+    // a numbered line ("1.", "Q2)") always begins a new question
+    if (numbered && !option) { start(); cur.lines.push(numbered[1]); return; }
+    // text after a blank line starts a new block (a heading or the next question)
+    if (cur && cur.closed && !option && !answer && !marks) start();
+    if (!cur) start();
+    if (answer) { cur.answer = answer[1].toUpperCase(); return; }
+    if (marks) { cur.marks = Number(marks[1]); return; }
+    if (option && (cur.lines.length || cur.options.length)) {
+      let optText = option[2].trim();
+      let correct = false;
+      if (/\(\s*correct\s*\)$/i.test(optText) || /\*$/.test(optText)) {
+        correct = true;
+        optText = optText.replace(/\(\s*correct\s*\)$/i, '').replace(/\*+$/, '').trim();
+      }
+      cur.options.push({ letter: option[1].toUpperCase(), text: optText, correct });
+      return;
+    }
+    if (cur.options.length) { start(); }
+    cur.lines.push(line);
+  });
+
+  // Lines above the first question with options (a title like "Year 4 Maths
+  // Test", instructions…) are headings: skipped, and listed for the teacher.
+  const firstReal = blocks.findIndex(b => b.options.length);
+  const headings = firstReal > 0 ? blocks.splice(0, firstReal).map(b => b.lines.join(' ')).filter(Boolean) : [];
+
+  const parsed = blocks.map(b => {
+    const options = b.options.map(o => ({ text: o.text, correct: o.correct }));
+    if (b.answer) {
+      const idx = b.options.findIndex(o => o.letter === b.answer);
+      if (idx === -1) b.errors.push(`"Answer: ${b.answer}" doesn't match an option`);
+      else options.forEach((o, i) => { o.correct = i === idx; });
+    }
+    const questionText = b.lines.join(' ').trim();
+    if (!questionText) b.errors.push('No question text');
+    if (options.length < 2) b.errors.push('Needs at least 2 options (A., B., …)');
+    if (options.length > 6) b.errors.push('At most 6 options');
+    const correctCount = options.filter(o => o.correct).length;
+    if (correctCount === 0) b.errors.push('No correct answer — add * after it or an "Answer: B" line');
+    if (correctCount > 1) b.errors.push('More than one answer marked correct');
+    return { questionText, marks: b.marks, options, errors: b.errors };
+  });
+  parsed.headings = headings;
+  return parsed;
+}
+
+function cbtqBulkParse() {
+  const text = document.getElementById('cbtq-bulk-text').value;
+  _cbtqBulkParsed = cbtqParseQuestions(text);
+  const ok = _cbtqBulkParsed.filter(q => !q.errors.length);
+  const bad = _cbtqBulkParsed.length - ok.length;
+  const status = document.getElementById('cbtq-bulk-status');
+  const save = document.getElementById('cbtq-bulk-save');
+  if (!_cbtqBulkParsed.length) {
+    status.className = 'cbtq-bulk-status';
+    status.textContent = 'Your questions will appear here as you type.';
+  } else if (bad) {
+    status.className = 'cbtq-bulk-status bad';
+    status.textContent = `${ok.length} ready · ${bad} need fixing (shown in red). Fix them in the box on the left.`;
+  } else {
+    const marks = ok.reduce((s, q) => s + q.marks, 0);
+    status.className = 'cbtq-bulk-status good';
+    status.textContent = `✓ ${ok.length} question${ok.length === 1 ? '' : 's'} ready · ${marks} mark${marks === 1 ? '' : 's'}`;
+  }
+  save.disabled = !_cbtqBulkParsed.length || bad > 0;
+  save.textContent = _cbtqBulkParsed.length && !bad ? `Add ${ok.length} Question${ok.length === 1 ? '' : 's'}` : 'Add Questions';
+  const headings = _cbtqBulkParsed.headings || [];
+  document.getElementById('cbtq-bulk-preview').innerHTML = (headings.length
+    ? `<div class="cbtq-prev" style="background:var(--black-3);font-size:11.5px;color:var(--text-3);">Skipped heading${headings.length === 1 ? '' : 's'} (not questions): ${headings.map(h => `“${escapeHtml(h.length > 60 ? h.slice(0, 60) + '…' : h)}”`).join(', ')}</div>`
+    : '') + _cbtqBulkParsed.map((q, i) => `
+    <div class="cbtq-prev ${q.errors.length ? 'bad' : ''}">
+      <div class="cbtq-prev-q"><strong>${i + 1}.</strong> ${escapeHtml(q.questionText || '(no question text)')} <span class="cbtq-marks">${q.marks} mark${q.marks === 1 ? '' : 's'}</span></div>
+      <div class="cbtq-opts">${q.options.map((o, j) => `<span class="cbtq-opt ${o.correct ? 'correct' : ''}">${String.fromCharCode(65 + j)}. ${escapeHtml(o.text)}${o.correct ? ' ✓' : ''}</span>`).join('')}</div>
+      ${q.errors.length ? `<div class="cbtq-prev-err">${q.errors.map(escapeHtml).join(' · ')}</div>` : ''}
+    </div>`).join('');
+}
+
+async function cbtqBulkFile(input) {
+  const file = input.files?.[0];
+  if (!file) return;
+  const note = document.getElementById('cbtq-bulk-file-note');
+  note.textContent = 'Reading file…';
+  try {
+    let text;
+    if (/\.txt$/i.test(file.name)) {
+      text = await file.text();
+    } else {
+      const fileDataUrl = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = () => reject(new Error('Could not read file'));
+        reader.readAsDataURL(file);
+      });
+      text = (await apiFetch('/api/teacher/cbt/extract-text', { method: 'POST', body: JSON.stringify({ fileDataUrl }) })).text;
+    }
+    const box = document.getElementById('cbtq-bulk-text');
+    box.value = box.value.trim() ? `${box.value.trim()}\n\n${text}` : text;
+    cbtqBulkParse();
+    note.textContent = `Loaded "${file.name}" — check the preview on the right.`;
+  } catch (err) {
+    note.textContent = '';
+    showToast(err.message);
+  } finally {
+    input.value = '';
+  }
+}
+
+async function cbtqBulkSave(btn) {
+  const ctx = cbtqCurrentContext();
+  const questions = _cbtqBulkParsed.filter(q => !q.errors.length);
+  if (!questions.length || questions.length !== _cbtqBulkParsed.length) return;
+  const bank = cbtqPickedBank('cbtq-bb');
+  if (!cbtqBankComplete(bank)) return showToast('Choose the question bank (session, term and exam)');
+  btn.disabled = true;
+  try {
+    const data = await apiFetch('/api/teacher/cbt/questions/bulk', {
+      method: 'POST',
+      body: JSON.stringify({ classCode: ctx.classCode, subjectId: ctx.subjectId, questions, ...bank }),
+    });
+    showToast(`${data.added} question${data.added === 1 ? '' : 's'} added to ${cbtqContextLabel(ctx)} · ${cbtqBankText(bank)}`);
+    document.getElementById('cbtq-bulk-text').value = '';
+    cbtqCloseBulk();
+    cbtqLoadQuestions();
+  } catch (err) {
+    showToast(err.message);
+    btn.disabled = false;
+  }
+}
+
+init().then(restoreTabFromUrl);

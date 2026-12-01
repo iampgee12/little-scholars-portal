@@ -5,7 +5,7 @@ async function apiFetch(url, options = {}) {
     ...options,
   });
   if (res.status === 401) {
-    window.location.replace('index.html');
+    window.location.replace('/signin');
     throw new Error('Authentication required');
   }
   const data = await res.json().catch(() => ({}));
@@ -15,10 +15,19 @@ async function apiFetch(url, options = {}) {
 
 let currentUser = null;
 
-function showToast(msg) {
+function showToast(msg, type = '') {
   const t = document.getElementById('toast');
   t.textContent = msg;
+  const text = String(msg || '');
+  const inferredError = /\b(error|failed|failure|invalid|required|choose|select|enter|please|must|cannot|can't|not found|already exists|already assigned|before assigning|missing|unavailable|unable|denied|blocked|expired|nothing to|no .* found|not enough|only .* can)\b/i.test(text);
+  const inferredSuccess = /\b(saved|added|switched on|switched off|turned on|turned off|now written|can now be|assigned|deleted|removed|created|updated|published|sent|verified|moved|reinstated|accepted|deactivated|reactivated|posted|uploaded|restored|completed|successful|marked|cleared|enabled|disabled|recorded|generated|copied|approved|rejected|received|changed)\b/i.test(text);
+  const status = type === 'warn' ? 'error' : type || (inferredError && !(inferredSuccess && /already verified/i.test(text)) ? 'error' : inferredSuccess ? 'success' : 'error');
+  t.classList.toggle('toast-error', status === 'error');
+  t.classList.toggle('toast-success', status === 'success');
+  t.classList.toggle('toast-info', status === 'info');
+  t.setAttribute('role', status === 'error' ? 'alert' : 'status');
   t.style.display = 'block';
+  if (window.uiPlaceToast) window.uiPlaceToast(t);
   clearTimeout(showToast._t);
   showToast._t = setTimeout(() => t.style.display = 'none', 3000);
 }
@@ -239,15 +248,14 @@ async function loadAllResults() {
 async function init() {
   const session = await apiFetch('/api/session');
   if (session.user.role !== 'student') {
-    window.location.replace('index.html');
+    window.location.replace('/signin');
     return;
   }
   const acct = session.user;
   currentUser = acct;
-  document.getElementById('s-avatar').textContent = acct.initials;
+  renderUserAvatar(document.getElementById('s-avatar'), acct);
   document.getElementById('s-name').textContent = acct.name;
   document.getElementById('s-grade').textContent = acct.grade || 'Student Portal';
-  document.title = `Little Scholars - ${acct.firstName}`;
 
   const hr = new Date().getHours();
   const gr = hr < 12 ? 'Good morning' : hr < 17 ? 'Good afternoon' : 'Good evening';
@@ -266,21 +274,53 @@ async function init() {
 }
 
 const TAB_META = {
-  dashboard: { title: 'Dashboard', sub: "Today's summary" },
+  profile: { title: 'My Profile', sub: 'Your account' },
+  dashboard: { title: 'Dashboard', get sub() { return new Date().toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }); } },
   timetable: { title: 'Timetable', sub: 'Class Schedule' },
   assignments: { title: 'Assignments', sub: 'Coming soon' },
   courses: { title: 'Courses & Grades', sub: '' },
   results: { title: 'Exam Results', sub: '' },
 };
 
+// Keep the open page in the address (…#tabName) so a refresh reopens it with
+// its menu item highlighted — the user always sees where they are.
+function rememberTab(tab) {
+  // each page opened is a step the browser's Back button returns to
+  if (location.hash !== `#${tab}`) history[fromHistory ? 'replaceState' : 'pushState'](null, '', `${location.pathname}${location.search}#${tab}`);
+  document.querySelector('.user-pill')?.classList.toggle('pill-active', tab === 'profile');
+}
+
+// Brought back from the browser's memory (Back/Forward): load it afresh, which
+// sends a signed-out visitor to sign-in instead of showing the saved page
+window.addEventListener('pageshow', e => { if (e.persisted) location.reload(); });
+
+// Back / Forward: reopen the page named in the address (none: the dashboard)
+let fromHistory = false;
+window.addEventListener('popstate', () => {
+  fromHistory = true;
+  try {
+    if (location.hash) restoreTabFromUrl();
+    else switchTab('dashboard', document.querySelector(`[data-tab="dashboard"], .nav-item[onclick*="switchTab('dashboard'"]`));
+  } finally { fromHistory = false; }
+});
+
+function restoreTabFromUrl() {
+  const tab = location.hash.slice(1);
+  if (!/^[A-Za-z]+$/.test(tab) || !document.getElementById(`tab-${tab}`)) return false;
+  switchTab(tab, document.querySelector(`.nav-item[onclick*="switchTab('${tab}'"]`));
+  return true;
+}
+
 function switchTab(tab, trigger) {
   document.querySelectorAll('.tab-panel').forEach(p => p.classList.remove('active'));
   document.querySelectorAll('.nav-item').forEach(n => n.classList.remove('active'));
   document.getElementById(`tab-${tab}`).classList.add('active');
   if (trigger) trigger.classList.add('active');
+  rememberTab(tab);
   const m = TAB_META[tab] || {};
   document.getElementById('topbar-title').textContent = m.title || tab;
   if (m.sub) document.getElementById('topbar-sub').textContent = m.sub;
+  if (tab === 'profile') profileInit();
 }
 
 function switchResult(examType, btn) {
@@ -302,16 +342,14 @@ async function signOut() {
   await fetch('/api/logout', { method: 'POST' }).catch(() => {});
   localStorage.removeItem('ls_user_id');
   localStorage.removeItem('ls_user_role');
-  window.location.href = 'index.html';
+  // replace: Forward after signing out can't reopen the account
+  window.location.replace('/signin');
 }
 
 // ── SIDEBAR TOGGLE (desktop collapse + mobile drawer) ──
+// The whole menu (and its submenus) shows the moment it opens: no item-by-item flow-in
 function mobStaggerItems(sidebar) {
-  var els = Array.from(sidebar.querySelectorAll('.sidebar-logo,.user-pill,.nav-item'));
-  els.forEach(function(el) { el.style.opacity = '0'; el.style.animation = 'none'; });
-  els.forEach(function(el, i) {
-    el.style.animation = 'mobNavIn 0.38s cubic-bezier(0.4,0,0.2,1) ' + (120 + i * 48) + 'ms both';
-  });
+  mobClearStagger(sidebar);
 }
 function mobClearStagger(sidebar) {
   sidebar.querySelectorAll('.sidebar-logo,.user-pill,.nav-item').forEach(function(el) {
@@ -354,26 +392,56 @@ document.addEventListener('click', function(e) {
   if (leafLink) setTimeout(mobCloseSidebar, 180);
 });
 
-// ── ACCOUNT SETTINGS ──
-function openAccountSettings() {
+
+
+// ── PROFILE PAGE ──
+function renderUserAvatar(el, u) {
+  if (!el) return;
+  if (u?.photoPath) el.innerHTML = `<img src="/${escapeHtml(u.photoPath)}" alt="">`;
+  else el.textContent = u?.initials || '';
+}
+
+function fmtProfileDate(iso) {
+  if (!iso) return '';
+  const d = new Date(iso + 'T00:00:00');
+  return isNaN(d) ? iso : d.toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' });
+}
+
+function profileInit() {
   const u = currentUser || {};
-  document.getElementById('as-avatar').textContent = u.initials || '';
+  renderUserAvatar(document.getElementById('as-avatar'), u);
   document.getElementById('as-name').textContent = u.name || '';
-  document.getElementById('as-role').textContent = u.role === 'student' ? 'Student' : (u.role || '');
-  document.getElementById('as-email').value = u.email || '';
+  document.getElementById('as-role').textContent = 'Student';
+  const rows = [
+    ['Name', u.name],
+    ['Student ID', u.id],
+    ['Class', u.grade],
+    ['Date of Birth', fmtProfileDate(u.dob)],
+    ['Gender', u.gender],
+    ['Religion', u.religion],
+    ['Blood Group', u.bloodGroup],
+    ['Phone', u.phone],
+    ['Email', u.email],
+    ['Address', u.address],
+  ];
+  document.getElementById('as-info-table').innerHTML = rows.map(([k, v]) =>
+    `<div class="as-info-row"><span class="as-info-key">${k}</span><span class="as-info-val">${escapeHtml(String(v || '—'))}</span></div>`
+  ).join('');
+
+  renderUserAvatar(document.getElementById('pf-photo-preview'), u);
+  document.getElementById('pf-name').value = u.name || '';
+  document.getElementById('pf-dob').value = u.dob || '';
+  document.getElementById('pf-gender').value = u.gender || '';
+  document.getElementById('pf-religion').value = u.religion || '';
+  document.getElementById('pf-blood').value = u.bloodGroup || '';
+  document.getElementById('pf-phone').value = u.phone || '';
+  document.getElementById('pf-email').value = u.email || '';
+  document.getElementById('pf-address').value = u.address || '';
+
   document.getElementById('as-pw-current').value = '';
   document.getElementById('as-pw-new').value = '';
   document.getElementById('as-pw-confirm').value = '';
-
-  const rows = [['Student ID', u.id || '—'], ['Role', u.role === 'student' ? 'Student' : (u.role || '—')]];
-  if (u.grade) rows.push(['Class', u.grade]);
-  rows.push(['Email', u.email || 'Not set']);
-  document.getElementById('as-info-table').innerHTML = rows.map(([k, v]) =>
-    `<div class="as-info-row"><span class="as-info-key">${k}</span><span class="as-info-val">${escapeHtml(String(v))}</span></div>`
-  ).join('');
-
   switchAsTab('view', document.getElementById('as-tab-view'));
-  document.getElementById('account-settings-modal').style.display = 'flex';
 }
 
 function switchAsTab(tab, btn) {
@@ -381,6 +449,38 @@ function switchAsTab(tab, btn) {
   document.querySelectorAll('.as-panel').forEach(p => p.classList.remove('active'));
   if (btn) btn.classList.add('active');
   document.getElementById(`as-panel-${tab}`).classList.add('active');
+}
+
+async function saveProfile(btn) {
+  const val = id => document.getElementById(id)?.value.trim() || '';
+  btn.disabled = true;
+  try {
+    const body = {
+      name: val('pf-name'),
+      dob: val('pf-dob'),
+      dateOfAppointment: val('pf-doa'),
+      gender: val('pf-gender'),
+      religion: val('pf-religion'),
+      bloodGroup: val('pf-blood'),
+      phone: val('pf-phone'),
+      email: val('pf-email'),
+      address: val('pf-address'),
+    };
+    if (body.email.toLowerCase() !== String(currentUser?.email || '').toLowerCase()) {
+      body.currentPassword = await askCurrentPassword('Your email receives your password reset links, so changing it needs your current password.');
+      if (!body.currentPassword) return;
+    }
+    const data = await apiFetch('/api/account/profile', { method: 'PUT', body: JSON.stringify(body) });
+    currentUser = data.user;
+    renderUserAvatar(document.getElementById('s-avatar'), data.user);
+    document.getElementById('s-name').textContent = data.user.name;
+    profileInit();
+    showToast('Profile updated');
+  } catch (err) {
+    showToast(err.message);
+  } finally {
+    btn.disabled = false;
+  }
 }
 
 function toggleAsPw(inputId, btn) {
@@ -392,20 +492,7 @@ function toggleAsPw(inputId, btn) {
     : '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2 2l12 12"/><path d="M1 8s2.5-4.5 7-4.5c1.1 0 2.1.25 3 .65M15 8s-1 1.8-2.9 3.15M9.4 9.4a2 2 0 0 1-2.8-2.8"/></svg>';
 }
 
-function closeAccountSettings() {
-  document.getElementById('account-settings-modal').style.display = 'none';
-}
 
-async function saveAccountEmail() {
-  const email = document.getElementById('as-email').value.trim();
-  try {
-    const data = await apiFetch('/api/account', { method: 'PUT', body: JSON.stringify({ email }) });
-    currentUser = data.user;
-    showToast('Email updated');
-  } catch (err) {
-    showToast(err.message);
-  }
-}
 
 async function changeAccountPassword() {
   const currentPassword = document.getElementById('as-pw-current').value;
@@ -430,4 +517,4 @@ async function changeAccountPassword() {
   }
 }
 
-init();
+init().then(restoreTabFromUrl);

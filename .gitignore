@@ -16,3 +16,15 @@ published_reports/
 # Local Claude settings
 .claude/settings.local.json
 school.sqlite.bak-*
+
+# Database backups (contain everyone's personal data)
+backups/
+
+# Offline CBT: exam-computer data and exam/results files (questions, answers, pupils)
+exam-data/
+*.ucscbt
+*.ucsres
+
+# Windows exam-server app build output (built at deploy)
+dist/
+exam-app/.cache/

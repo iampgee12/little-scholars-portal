@@ -1,17 +1,31 @@
+
+// A value for inline click code: a JS string literal, made safe for the HTML attribute, so names with
+// apostrophes (O'Brien) or crafted text can't end the string and run as code
+function jsArg(value) {
+  return JSON.stringify(String(value ?? '')).replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+}
+
 const state = {
   user: null,
   setup: null,
   editingStudentId: null,
   pendingDeleteStudentId: null,
   editingStaffId: null,
-  editingAssignmentId: null,
-  reviewingBatchId: null,
-  batchReview: null,
-  staffFilter: 'All Staff',
   gradebookBatch: null,
   cognitiveRatings: {},
   cognitiveStudentId: null,
   cognitiveExamType: 'Mid-Term Exam',
+};
+
+// Settings for the shared Review Results / result-sheet code (results-review.js).
+const RR = {
+  role: 'admin',
+  api: '/api/admin',
+  classLabel: code => (state.setup?.classes || []).find(c => c.code === code)?.label || code || '',
+  sessionLabel: () => state.setup?.academic?.sessionLabel || '',
+  openTab: tab => switchTab(tab, visibleNavItem(tab)),
+  onBroadsheetView: () => syncPublishButtons(),
+  onBroadsheetLoaded: () => syncPublishButtons(),
 };
 
 const DEFAULT_STUDENT_PASSWORD = '1234';
@@ -47,6 +61,10 @@ const SKILL_GROUPS = [
   },
 ];
 
+function genderLabel(g) {
+  return g === 'F' ? 'Female' : g === 'M' ? 'Male' : '—';
+}
+
 function escapeHtml(value) {
   return String(value ?? '').replace(/[&<>"']/g, char => ({
     '&': '&amp;',
@@ -64,11 +82,11 @@ async function apiFetch(url, options = {}) {
     ...options,
   });
   if (res.status === 401) {
-    window.location.replace('index.html');
+    window.location.replace('/signin');
     throw new Error('Authentication required');
   }
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || 'Request failed');
+  if (!res.ok) throw Object.assign(new Error(data.error || 'Request failed'), { status: res.status, data });
   return data;
 }
 
@@ -92,10 +110,19 @@ function gradeClass(avg) {
   return 'gp-d';
 }
 
-function showToast(msg) {
+function showToast(msg, type = '') {
   const t = document.getElementById('toast');
   t.textContent = msg;
+  const text = String(msg || '');
+  const inferredError = /\b(error|failed|failure|invalid|required|choose|select|enter|please|must|cannot|can't|not found|already exists|already assigned|before assigning|missing|unavailable|unable|denied|blocked|expired|nothing to|no .* found|not enough|only .* can)\b/i.test(text);
+  const inferredSuccess = /\b(saved|added|switched on|switched off|turned on|turned off|now written|can now be|assigned|deleted|removed|created|updated|published|sent|verified|moved|reinstated|accepted|deactivated|reactivated|posted|uploaded|restored|completed|successful|marked|cleared|enabled|disabled|recorded|generated|copied|approved|rejected|received|changed)\b/i.test(text);
+  const status = type === 'warn' ? 'error' : type || (inferredError && !(inferredSuccess && /already verified/i.test(text)) ? 'error' : inferredSuccess ? 'success' : 'error');
+  t.classList.toggle('toast-error', status === 'error');
+  t.classList.toggle('toast-success', status === 'success');
+  t.classList.toggle('toast-info', status === 'info');
+  t.setAttribute('role', status === 'error' ? 'alert' : 'status');
   t.style.display = 'block';
+  if (window.uiPlaceToast) window.uiPlaceToast(t);
   clearTimeout(showToast._t);
   showToast._t = setTimeout(() => t.style.display = 'none', 3000);
 }
@@ -117,18 +144,6 @@ function priorityColor(p) {
   return 'var(--green)';
 }
 
-function fileToDataUrl(inputId) {
-  const input = document.getElementById(inputId);
-  const file = input?.files?.[0];
-  if (!file) return Promise.resolve('');
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(reader.result);
-    reader.onerror = () => reject(reader.error || new Error('Could not read file'));
-    reader.readAsDataURL(file);
-  });
-}
-
 let announcements = [
   { id: Date.now() + 1, title: 'Results Submission Deadline', body: 'All teachers must submit Term 2 results by Friday 30 May 2026. Contact the Registrar if you need an extension.', date: '13 MAY 2026', priority: 'urgent' },
   { id: Date.now() + 2, title: 'Inter-School Sports Day', body: 'All staff required on duty on Friday 17 May. PE teachers to report by 7:00 AM.', date: '12 MAY 2026', priority: 'important' },
@@ -140,14 +155,13 @@ async function init() {
   try {
     const session = await apiFetch('/api/session');
     if (session.user.role !== 'admin') {
-      window.location.replace('index.html');
+      window.location.replace('/signin');
       return;
     }
     state.user = session.user;
-    document.getElementById('a-avatar').textContent = state.user.initials;
+    renderUserAvatar(document.getElementById('a-avatar'), state.user);
     document.getElementById('a-name').textContent = state.user.name;
     document.getElementById('a-greeting').textContent = `${greeting()}, ${state.user.firstName}.`;
-    document.title = `Little Scholars - ${state.user.name}`;
 
     await loadResultSetup();
     loadGradeScaleFromServer();
@@ -155,10 +169,9 @@ async function init() {
     populateDashboard();
     populateStudents();
     populateParents();
-    clearStudentForm();
     populateStaff();
     renderAnnouncements();
-    bootstrapBroadsheetFocusMode();
+    if (!restoreTabFromUrl()) bootstrapClassResultLink();
   } catch (err) {
     showToast(err.message);
   }
@@ -184,7 +197,6 @@ async function loadResultSetup() {
   populateGradebookControls();
   populateCognitiveControls();
   renderAssignments();
-  renderResultBatches();
   renderPublications();
   renderEmailConfigStatus();
   renderEmailQueue();
@@ -243,15 +255,15 @@ function renderFinanceTrend(containerId, rows) {
 function renderFeesSummary(containerId, data) {
   const el = document.getElementById(containerId);
   if (!el) return;
-  const s = (data && data.summary) || { totalInvoiced: 0, totalPaid: 0, totalBalance: 0 };
-  const total = s.totalInvoiced || 0;
-  const paidPct = total ? Math.round((s.totalPaid / total) * 100) : 0;
+  const s = (data && data.summary) || { total: 0, paid: 0, due: 0 };
+  const total = s.total || 0;
+  const paidPct = total ? Math.round((s.paid / total) * 100) : 0;
   const duePct = total ? 100 - paidPct : 0;
   el.innerHTML = `
     <div class="fees-track"><div class="fees-fill-paid" style="width:${paidPct}%;"></div><div class="fees-fill-due" style="width:${duePct}%;"></div></div>
     <div class="fees-legend-row"><span class="perf-key">Total Invoiced</span><span class="perf-val">${fmtNaira(total)}</span></div>
-    <div class="fees-legend-row"><span class="perf-key">Paid (${paidPct}%)</span><span class="perf-val pv-green">${fmtNaira(s.totalPaid)}</span></div>
-    <div class="fees-legend-row"><span class="perf-key">Due (${duePct}%)</span><span class="perf-val pv-red">${fmtNaira(s.totalBalance)}</span></div>`;
+    <div class="fees-legend-row"><span class="perf-key">Paid (${paidPct}%)</span><span class="perf-val pv-green">${fmtNaira(s.paid)}</span></div>
+    <div class="fees-legend-row"><span class="perf-key">Due (${duePct}%)</span><span class="perf-val pv-red">${fmtNaira(s.due)}</span></div>`;
 }
 
 async function populateDashboard() {
@@ -341,41 +353,9 @@ async function populateDashboard() {
 
   // ── Fees summary (async) ──
   try {
-    const feesData = await apiFetch(`/api/admin/fees/invoices${academic.id ? `?academicId=${academic.id}` : ''}`);
+    const feesData = await apiFetch(`/api/admin/fees/invoices${academic.id ? `?session=${encodeURIComponent(academic.sessionLabel)}&term=${encodeURIComponent(academic.termLabel)}` : ''}`);
     renderFeesSummary('d-fees-summary', feesData);
   } catch (e) {}
-}
-
-function populateStudents() {
-  const tbody = document.getElementById('stu-tbody');
-  const all = [...(state.setup.students || [])].sort((a, b) => Number(b.avg) - Number(a.avg));
-  tbody.innerHTML = '';
-  document.getElementById('stu-count-label').textContent = `Student Directory - ${all.length} records`;
-  all.forEach(student => {
-    const grade = scoreToGrade(student.avg);
-    const tr = document.createElement('tr');
-    tr.dataset.name = student.name.toLowerCase();
-    tr.dataset.id = student.id.toLowerCase();
-    tr.innerHTML = `
-      <td>${student.photoPath ? `<img class="stu-av-photo" src="/${escapeHtml(student.photoPath)}" alt="">` : `<span class="stu-av">${escapeHtml(student.initials)}</span>`}<strong>${escapeHtml(student.name)}</strong></td>
-      <td style="font-family:'DM Mono',monospace;font-size:11px;color:var(--text-3);">${escapeHtml(student.id)}</td>
-      <td style="color:var(--text-2);">Class ${escapeHtml(student.classCode)}</td>
-      <td style="color:var(--text-3);">${student.gender === 'F' ? 'Female' : 'Male'}</td>
-      <td style="font-family:'DM Mono',monospace;font-weight:700;">${student.avg}%</td>
-      <td><span class="grade-pill ${gradeClass(student.avg)}">${grade}</span></td>
-      <td><div class="att-bar"><div class="att-track"><div class="att-fill" style="width:${student.att}%;background:${student.att >= 90 ? 'var(--green)' : student.att >= 75 ? 'var(--amber)' : 'var(--red)'};"></div></div><span style="font-size:10px;color:var(--text-3);font-family:'DM Mono',monospace;">${student.att}%</span></div></td>
-      <td style="color:var(--text-3);font-size:12px;">${escapeHtml(student.parentEmail || '-')}</td>
-      <td>${accountStatusToggle(student.id, student.active)}</td>
-      <td><button class="post-btn" style="padding:6px 10px;" onclick="editStudent('${escapeHtml(student.id)}')">Edit</button></td>`;
-    tbody.appendChild(tr);
-  });
-}
-
-function filterStudents() {
-  const q = document.getElementById('stu-search').value.toLowerCase();
-  document.querySelectorAll('#stu-tbody tr').forEach(tr => {
-    tr.style.display = (tr.dataset.name.includes(q) || tr.dataset.id.includes(q)) ? '' : 'none';
-  });
 }
 
 // ── STUDENT TAGS ──
@@ -424,7 +404,7 @@ async function stSubmitNewTag() {
   } catch (err) { showToast(err.message); }
 }
 async function stDeleteTag(id) {
-  if (!confirm('Delete this tag? Students will be unassigned from it.')) return;
+  if (!await uiConfirm('Delete this tag? Students will be unassigned from it.')) return;
   try {
     await apiFetch(`/api/admin/student-tags/${id}`, { method: 'DELETE' });
     showToast('Tag deleted');
@@ -448,7 +428,7 @@ async function stOpenDetail(id) {
       <tr>
         <td>${escapeHtml(s.name)}</td>
         <td>${escapeHtml(s.classLabel || s.classCode)}</td>
-        <td><button class="del-btn" style="padding:4px 10px;font-size:11px;" onclick="stUnassignStudent('${escapeHtml(s.id)}')">Remove</button></td>
+        <td><button class="del-btn" style="padding:4px 10px;font-size:11px;" onclick="stUnassignStudent(${jsArg(s.id)})">Remove</button></td>
       </tr>
     `).join('') : '<tr><td colspan="3" style="padding:16px;text-align:center;color:var(--text-3)">No students tagged yet</td></tr>';
   } catch (err) { showToast(err.message); }
@@ -485,42 +465,79 @@ function caInit() {
   // classes, so nobody can be promoted/transferred into a hidden class.
   const allOptions = (state.setup.classes || []).map(c => `<option value="${c.code}">${escapeHtml(c.label)}${c.archived ? ' (Archived)' : ''}</option>`).join('');
   const activeOptions = (state.setup.classes || []).filter(c => !c.archived).map(c => `<option value="${c.code}">${escapeHtml(c.label)}</option>`).join('');
-  fromSel.innerHTML = '<option value="">Select Class</option>' + allOptions;
-  toSel.innerHTML = '<option value="">Select Class</option>' + activeOptions;
-  document.getElementById('ca-students-list').innerHTML = '<span style="font-size:12px;color:var(--text-3);">Select a class to load students.</span>';
+  fromSel.innerHTML = '<option value="">— Choose class —</option>' + allOptions;
+  toSel.innerHTML = '<option value="">— Choose new class —</option>' + activeOptions;
+  caFromClassChanged();
+  caToClassChanged();
   caLoadStatusList();
+}
+
+function caArmSelect(selectId, classCode, placeholder) {
+  const sel = document.getElementById(selectId);
+  const hasArms = !!classCode && (state.setup.classArms || []).some(a => a.classCode === classCode);
+  sel.innerHTML = hasArms ? attArmOptions(classCode, placeholder) : `<option value="">${classCode ? 'No arms' : placeholder}</option>`;
+  sel.disabled = !hasArms;
+  return hasArms;
+}
+
+function caFromClassChanged() {
+  caArmSelect('ca-from-arm', document.getElementById('ca-from-class').value, 'All arms');
+  caLoadStudents();
+}
+
+function caToClassChanged() {
+  const hasArms = caArmSelect('ca-to-arm', document.getElementById('ca-to-class').value, '— Choose arm —');
+  document.getElementById('ca-to-arm').dataset.required = hasArms ? '1' : '';
 }
 
 async function caLoadStudents() {
   const classCode = document.getElementById('ca-from-class').value;
+  const armId = document.getElementById('ca-from-arm').value;
   const wrap = document.getElementById('ca-students-list');
-  if (!classCode) { wrap.innerHTML = '<span style="font-size:12px;color:var(--text-3);">Select a class to load students.</span>'; return; }
-  wrap.innerHTML = '<span style="font-size:12px;color:var(--text-3);">Loading…</span>';
+  if (!classCode) { wrap.innerHTML = '<span class="ca-empty">Choose the class the pupils are in now.</span>'; caUpdateCount(); return; }
+  wrap.innerHTML = '<span class="ca-empty">Loading…</span>';
   try {
     const data = await apiFetch(`/api/admin/students/by-class?classCode=${encodeURIComponent(classCode)}&status=active`);
-    const students = data.students || [];
-    wrap.innerHTML = students.length ? students.map(s => `
-      <label style="display:flex;align-items:center;gap:8px;font-size:12px;"><input type="checkbox" class="ca-student-check" value="${escapeHtml(s.id)}"> ${escapeHtml(s.name)} <span style="color:var(--text-3);">(${escapeHtml(s.id)})</span></label>
-    `).join('') : '<span style="font-size:12px;color:var(--text-3);">No active students in this class.</span>';
-  } catch (err) { wrap.innerHTML = `<span style="font-size:12px;color:var(--red);">${escapeHtml(err.message)}</span>`; }
+    const students = (data.students || []).filter(st => !armId || String(st.classArmId) === String(armId));
+    wrap.innerHTML = students.length ? students.map(st => `
+      <label class="ca-student"><input type="checkbox" class="ca-student-check" value="${escapeHtml(st.id)}" checked onchange="caUpdateCount()">
+        ${pupilAvatar(st)}<span>${escapeHtml(st.name)}<small>${escapeHtml(st.regNo || st.id)}${st.classArmName ? ` · ${escapeHtml(st.classArmName)}` : ''}</small></span></label>
+    `).join('') : '<span class="ca-empty">No active pupils in this class.</span>';
+    document.getElementById('ca-select-all').checked = true;
+  } catch (err) { wrap.innerHTML = `<span class="ca-empty" style="color:var(--red);">${escapeHtml(err.message)}</span>`; }
+  caUpdateCount();
+}
+
+function caUpdateCount() {
+  const all = document.querySelectorAll('.ca-student-check').length;
+  const picked = caSelectedIds().length;
+  document.getElementById('ca-selected-count').textContent = all ? `${picked} of ${all} selected` : '';
+  const btn = document.getElementById('ca-promote-btn');
+  btn.textContent = picked ? `Move ${picked} Selected Pupil${picked === 1 ? '' : 's'}` : 'Move Selected Pupils';
 }
 
 function caToggleAll(box) {
-  document.querySelectorAll('.ca-student-check').forEach(cb => cb.checked = box.checked);
+  document.querySelectorAll('.ca-student-check').forEach(cb => { cb.checked = box.checked; });
+  caUpdateCount();
 }
 function caSelectedIds() {
   return [...document.querySelectorAll('.ca-student-check:checked')].map(cb => cb.value);
 }
 
 async function caPromote() {
+  const fromClass = document.getElementById('ca-from-class').value;
   const toClassCode = document.getElementById('ca-to-class').value;
+  const armSel = document.getElementById('ca-to-arm');
+  const toArmId = armSel.value;
   const studentIds = caSelectedIds();
-  if (!toClassCode) { showToast('Select a destination class'); return; }
-  if (!studentIds.length) { showToast('Select at least one student'); return; }
-  if (!confirm(`Move ${studentIds.length} student(s) to the selected class?`)) return;
+  if (!studentIds.length) { showToast('Tick at least one pupil'); return; }
+  if (!toClassCode) { showToast('Choose the new class'); return; }
+  if (armSel.dataset.required && !toArmId) { showToast('Choose the class arm in the new class'); return; }
+  const toLabel = RR.classLabel(toClassCode) + (toArmId ? ` (${armSel.selectedOptions[0].textContent})` : '');
+  if (!await uiConfirm(`Move ${studentIds.length} pupil${studentIds.length === 1 ? '' : 's'} from ${RR.classLabel(fromClass)} to ${toLabel}?`)) return;
   try {
-    const data = await apiFetch('/api/admin/students/promote', { method: 'POST', body: JSON.stringify({ toClassCode, studentIds }) });
-    showToast(`${data.moved} student(s) moved`);
+    const data = await apiFetch('/api/admin/students/promote', { method: 'POST', body: JSON.stringify({ toClassCode, toArmId: toArmId || null, studentIds }) });
+    showToast(`${data.moved} pupil${data.moved === 1 ? '' : 's'} moved to ${toLabel}`);
     await loadResultSetup();
     caLoadStudents();
   } catch (err) { showToast(err.message); }
@@ -530,7 +547,7 @@ async function caGraduate(status) {
   const studentIds = caSelectedIds();
   if (!studentIds.length) { showToast('Select at least one student'); return; }
   const label = status === 'left' ? 'mark as left' : 'graduate';
-  if (!confirm(`Are you sure you want to ${label} ${studentIds.length} student(s)? Their portal login will be deactivated.`)) return;
+  if (!await uiConfirm(`Are you sure you want to ${label} ${studentIds.length} student(s)? Their portal login will be deactivated.`)) return;
   try {
     await apiFetch('/api/admin/students/graduate', { method: 'POST', body: JSON.stringify({ studentIds, status }) });
     showToast(`${studentIds.length} student(s) updated`);
@@ -552,7 +569,7 @@ async function caLoadStatusList() {
         <td>${escapeHtml(s.name)}</td>
         <td>${escapeHtml(s.classLabel || s.classCode || '—')}</td>
         <td style="text-transform:capitalize;">${escapeHtml(s.status)}</td>
-        <td><button class="post-btn" style="padding:4px 10px;font-size:11px;" onclick="caOpenReinstate('${escapeHtml(s.id)}')">Reinstate</button></td>
+        <td><button class="post-btn" style="padding:4px 10px;font-size:11px;" onclick="caOpenReinstate(${jsArg(s.id)})">Reinstate</button></td>
       </tr>
     `).join('') : `<tr><td colspan="4" style="padding:20px;text-align:center;color:var(--text-3)">No ${escapeHtml(status)} students</td></tr>`;
   } catch (err) {
@@ -601,7 +618,7 @@ async function ehLoad() {
     tbody.innerHTML = rows.length ? rows.map(s => `
       <tr>
         <td>${escapeHtml(s.name)}</td>
-        <td>${s.gender === 'F' ? 'Female' : 'Male'}</td>
+        <td>${genderLabel(s.gender)}</td>
         <td>${escapeHtml(s.classLabel || s.classCode)}</td>
         <td style="text-transform:capitalize;">${escapeHtml(s.status)}</td>
         <td>${s.enrolledAt ? escapeHtml(s.enrolledAt.slice(0, 10)) : '<span style="color:var(--text-3);">Unknown</span>'}</td>
@@ -610,57 +627,6 @@ async function ehLoad() {
   } catch (err) {
     tbody.innerHTML = `<tr><td colspan="5" style="padding:20px;text-align:center;color:var(--red)">${escapeHtml(err.message)}</td></tr>`;
   }
-}
-
-// ── STUDENTS REGISTRY ──
-
-let srCache = [];
-
-function srInit() {
-  if (!state.setup) return;
-  const sel = document.getElementById('sr-class');
-  sel.innerHTML = '<option value="">All Classes</option>' + (state.setup.classes || []).map(c => `<option value="${c.code}">${escapeHtml(c.label)}</option>`).join('');
-  srLoad();
-}
-async function srLoad() {
-  const classCode = document.getElementById('sr-class').value;
-  const status = document.getElementById('sr-status').value;
-  const tbody = document.getElementById('sr-tbody');
-  tbody.innerHTML = '<tr><td colspan="7" style="padding:20px;text-align:center;color:var(--text-3)">Loading…</td></tr>';
-  try {
-    const params = new URLSearchParams({ status });
-    if (classCode) params.set('classCode', classCode);
-    const data = await apiFetch(`/api/admin/students/registry?${params.toString()}`);
-    srCache = data.students || [];
-    tbody.innerHTML = srCache.length ? srCache.map((s, i) => `
-      <tr>
-        <td>${i + 1}</td>
-        <td>${escapeHtml(s.regNo)}</td>
-        <td>${escapeHtml(s.name)}</td>
-        <td>${s.gender === 'F' ? 'Female' : 'Male'}</td>
-        <td>${escapeHtml(s.classLabel || s.classCode)}</td>
-        <td>${escapeHtml(s.parentEmail || '—')}</td>
-        <td>${s.enrolledAt ? escapeHtml(s.enrolledAt.slice(0, 10)) : '—'}</td>
-      </tr>
-    `).join('') : '<tr><td colspan="7" style="padding:20px;text-align:center;color:var(--text-3)">No students found</td></tr>';
-  } catch (err) {
-    tbody.innerHTML = `<tr><td colspan="7" style="padding:20px;text-align:center;color:var(--red)">${escapeHtml(err.message)}</td></tr>`;
-  }
-}
-function srPrint() {
-  const win = window.open('', '_blank');
-  win.document.write(`<html><head><title>Students Registry</title></head><body>${document.getElementById('sr-table').outerHTML}</body></html>`);
-  win.document.close();
-  win.print();
-}
-function srExportCsv() {
-  const headers = ['#', 'Reg No', 'Name', 'Gender', 'Class', 'Parent Email', 'Enrolled'];
-  const rows = srCache.map((s, i) => [i + 1, s.regNo, s.name, s.gender === 'F' ? 'Female' : 'Male', s.classLabel || s.classCode, s.parentEmail || '', s.enrolledAt ? s.enrolledAt.slice(0, 10) : '']);
-  const csv = [headers, ...rows].map(r => r.map(v => `"${String(v).replace(/"/g, '""')}"`).join(',')).join('\n');
-  const a = document.createElement('a');
-  a.href = 'data:text/csv;charset=utf-8,' + encodeURIComponent(csv);
-  a.download = 'students-registry.csv';
-  a.click();
 }
 
 // ── COMMUNICATION BOOK ──
@@ -726,7 +692,7 @@ async function cbkSubmitNew() {
   } catch (err) { showToast(err.message); }
 }
 async function cbkDelete(id) {
-  if (!confirm('Delete this entry?')) return;
+  if (!await uiConfirm('Delete this entry?')) return;
   try {
     await apiFetch(`/api/admin/communication-book/${id}`, { method: 'DELETE' });
     showToast('Deleted');
@@ -781,7 +747,7 @@ async function ecgSubmitNew() {
   } catch (err) { showToast(err.message); }
 }
 async function ecgDelete(id) {
-  if (!confirm('Delete this group?')) return;
+  if (!await uiConfirm('Delete this group?')) return;
   try {
     await apiFetch(`/api/admin/extracurricular-groups/${id}`, { method: 'DELETE' });
     showToast('Group deleted');
@@ -804,7 +770,7 @@ async function ecgOpenDetail(id) {
       <tr>
         <td>${escapeHtml(m.name)}</td>
         <td>${escapeHtml(m.classLabel || m.classCode)}</td>
-        <td><button class="del-btn" style="padding:4px 10px;font-size:11px;" onclick="ecgUnassignStudent('${escapeHtml(m.id)}')">Remove</button></td>
+        <td><button class="del-btn" style="padding:4px 10px;font-size:11px;" onclick="ecgUnassignStudent(${jsArg(m.id)})">Remove</button></td>
       </tr>
     `).join('') : '<tr><td colspan="3" style="padding:16px;text-align:center;color:var(--text-3)">No members yet</td></tr>';
   } catch (err) { showToast(err.message); }
@@ -828,35 +794,6 @@ async function ecgUnassignStudent(studentId) {
     ecgOpenDetail(ecgCurrentGroupId);
     ecgLoad();
   } catch (err) { showToast(err.message); }
-}
-
-function populateParents() {
-  const tbody = document.getElementById('parents-tbody');
-  if (!tbody) return;
-  const rows = [...(state.setup.students || [])]
-    .filter(student => student.parentEmail)
-    .sort((a, b) => String(a.parentEmail).localeCompare(String(b.parentEmail)));
-  const label = document.getElementById('parents-count-label');
-  if (label) label.textContent = `${rows.length} parent contact${rows.length === 1 ? '' : 's'}`;
-  if (!rows.length) {
-    tbody.innerHTML = '<tr><td colspan="5" style="color:var(--text-3);padding:16px;">No parent email records yet.</td></tr>';
-    return;
-  }
-  tbody.innerHTML = rows.map(student => `
-    <tr data-search="${escapeHtml(`${student.parentEmail} ${student.name} ${student.id} ${student.classCode}`.toLowerCase())}">
-      <td><strong>${escapeHtml(student.parentEmail)}</strong></td>
-      <td>${escapeHtml(student.name)}</td>
-      <td style="font-family:'DM Mono',monospace;color:var(--text-3);">${escapeHtml(student.id)}</td>
-      <td>${escapeHtml(student.classCode)}</td>
-      <td><span style="font-size:11px;color:var(--green);font-family:'DM Mono',monospace;">Linked</span></td>
-    </tr>`).join('');
-}
-
-function filterParents() {
-  const q = document.getElementById('parents-search').value.toLowerCase();
-  document.querySelectorAll('#parents-tbody tr').forEach(tr => {
-    tr.style.display = !q || (tr.dataset.search || '').includes(q) ? '' : 'none';
-  });
 }
 
 // ── ADMISSION APPLICATIONS ──
@@ -907,12 +844,12 @@ function renderAdmissions(data) {
       actions = `<span style="font-size:11px;color:var(--green);font-family:'DM Mono',monospace;">→ ${escapeHtml(a.convertedStudentId)}</span>`;
     } else if (a.status === 'pending') {
       actions = `
-        <button class="post-btn" style="padding:5px 9px;font-size:11px;background:var(--green);" onclick="updateAdmissionStatus(${a.id},'approved')">Approve</button>
-        <button class="post-btn" style="padding:5px 9px;font-size:11px;background:var(--red);" onclick="updateAdmissionStatus(${a.id},'rejected')">Reject</button>`;
+        <button class="post-btn btn-sm" onclick="updateAdmissionStatus(${a.id},'approved')">Approve</button>
+        <button class="del-btn btn-sm" onclick="updateAdmissionStatus(${a.id},'rejected')">Reject</button>`;
     } else if (a.status === 'approved') {
-      actions = `<button class="post-btn" style="padding:5px 9px;font-size:11px;" onclick="openConvertModal(${a.id},'${escapeHtml(a.applicantName)}')">Convert to Student</button>`;
+      actions = `<button class="post-btn" style="padding:5px 9px;font-size:11px;" onclick="openConvertModal(${a.id},${jsArg(a.applicantName)})">Convert to Student</button>`;
     } else {
-      actions = `<button class="post-btn" style="padding:5px 9px;font-size:11px;background:var(--amber);" onclick="updateAdmissionStatus(${a.id},'pending')">Reopen</button>`;
+      actions = `<button class="btn-outline btn-sm" onclick="updateAdmissionStatus(${a.id},'pending')">Reopen</button>`;
     }
     return `<tr>
       <td><strong>${escapeHtml(a.applicantName)}</strong>${a.gender ? ` <span style="color:var(--text-3);font-size:11px;">(${escapeHtml(a.gender)})</span>` : ''}</td>
@@ -1010,8 +947,8 @@ async function submitConvertApplication() {
 
 function accountStatusToggle(id, active) {
   return `<span class="staff-status-toggle">
-    <button type="button" class="${active ? 'on-active' : ''}" onclick="toggleAccountStatus('${escapeHtml(id)}', true)">ON</button>
-    <button type="button" class="${!active ? 'off-active' : ''}" onclick="toggleAccountStatus('${escapeHtml(id)}', false)">OFF</button>
+    <button type="button" class="${active ? 'on-active' : ''}" onclick="toggleAccountStatus(${jsArg(id)}, true)">ON</button>
+    <button type="button" class="${!active ? 'off-active' : ''}" onclick="toggleAccountStatus(${jsArg(id)}, false)">OFF</button>
   </span>`;
 }
 
@@ -1024,95 +961,30 @@ async function toggleAccountStatus(id, makeActive) {
     showToast(makeActive ? `${id} reactivated` : `${id} deactivated`);
     await loadResultSetup();
     populateStaff();
+    if (typeof sfpRefresh === 'function') sfpRefresh();
     populateStudents();
   } catch (err) {
     showToast(err.message);
   }
 }
 
-function populateStaff() {
-  const tbody = document.getElementById('staff-tbody');
-  if (!tbody) return;
-  tbody.innerHTML = '';
-  const staffRows = state.setup.staff || [];
-  const categories = [
-    'All Staff',
-    'Teacher',
-    'Accountant/Bursary Officer',
-    'Librarian',
-    'Registrar',
-    'Transport Manager',
-    'Hostel Manager',
-    'Store Manager',
-    'General Staff / Others',
-  ];
-  const counts = Object.fromEntries(categories.map(category => [category, category === 'All Staff' ? staffRows.length : 0]));
-  staffRows.forEach(staff => {
-    const category = staffCategory(staff);
-    counts[category] = (counts[category] || 0) + 1;
-  });
-  const countMap = {
-    'staff-count-all': counts['All Staff'],
-    'staff-count-teacher': counts.Teacher,
-    'staff-count-accountant': counts['Accountant/Bursary Officer'],
-    'staff-count-librarian': counts.Librarian,
-    'staff-count-registrar': counts.Registrar,
-    'staff-count-transport': counts['Transport Manager'],
-  };
-  Object.entries(countMap).forEach(([id, value]) => {
-    const el = document.getElementById(id);
-    if (el) el.textContent = value || 0;
-  });
-  const filters = document.getElementById('staff-role-filters');
-  if (filters) {
-    filters.innerHTML = categories.map(category => `
-      <button type="button" class="staff-filter-pill ${state.staffFilter === category ? 'active' : ''}" data-category="${escapeHtml(category)}" onclick="setStaffFilter('${escapeHtml(category)}')">
-        <span>${staffFilterIcon(category)}</span>${escapeHtml(category)}
-      </button>`).join('');
-  }
 
-  staffRows.forEach((staff, index) => {
-    const category = staffCategory(staff);
-    const areas = staffAssignments(staff);
-    const typeLabel = category === 'Teacher' ? 'Teacher' : category === 'General Staff / Others' ? (staff.role === 'admin' ? 'Admin' : 'Staff') : category.replace('Accountant/Bursary Officer', 'Accountant');
-    const designation = staff.roleLabel || (staff.role === 'admin' ? 'Administrator' : 'Staff');
-    const tr = document.createElement('tr');
-    tr.dataset.search = `${staff.name} ${staff.id} ${staff.roleLabel} ${staff.role} ${category} ${areas}`.toLowerCase();
-    tr.dataset.category = category;
-    tr.innerHTML = `
-      <td class="staff-index">${index + 1}</td>
-      <td>
-        <div class="staff-table-name">${escapeHtml(staff.name)}</div>
-        <div class="staff-table-sub">${escapeHtml(staff.id)}</div>
-        ${staff.role === 'admin' ? '<span class="staff-main-pill">Main Account</span>' : ''}
-      </td>
-      <td><span class="staff-type-pill">${escapeHtml(typeLabel)}</span></td>
-      <td><div class="staff-designation">${escapeHtml(designation)}</div></td>
-      <td class="staff-phone">-</td>
-      <td><button class="staff-profile-btn" title="Open staff profile" onclick="openStaffProfile('${escapeHtml(staff.id)}')">...</button></td>
-      <td>${staff.id === state.user.id ? '<span class="staff-status-on">ON</span>' : accountStatusToggle(staff.id, staff.active)}</td>`;
-    tbody.appendChild(tr);
-  });
-  filterStaff();
-}
-
-function filterStaff() {
-  const q = (document.getElementById('staff-search')?.value || '').toLowerCase();
-  document.querySelectorAll('#staff-tbody tr').forEach(tr => {
-    const matchesSearch = !q || (tr.dataset.search || '').includes(q);
-    const matchesCategory = state.staffFilter === 'All Staff' || tr.dataset.category === state.staffFilter;
-    tr.style.display = matchesSearch && matchesCategory ? '' : 'none';
-  });
-}
 
 function staffAssignments(staff) {
-  return (state.setup.assignments || [])
-    .filter(assignment => assignment.teacherId === staff.id)
-    .map(assignment => `${assignment.classCode} ${assignment.subjectName}`)
-    .join(', ') || (staff.role === 'admin' ? 'All' : 'Not assigned');
+  const assignments = (state.setup.assignments || []).filter(assignment => assignment.teacherId === staff.id);
+  if (staff.teacherType === 'class_teacher') {
+    return [...new Set(assignments.filter(item => item.teacherType === 'class_teacher').map(item => item.classLabel || item.classCode))].join(', ') || 'Not assigned';
+  }
+  return assignments
+    .filter(assignment => assignment.teacherType === 'subject_teacher' && !classTeacherHandles(assignment.classCode, assignment.subjectId))
+    .map(assignment => assignment.classCode + ' ' + assignment.subjectName)
+    .join(', ') || (isAdminAccount(staff) ? 'All' : staff.role === 'teacher' ? 'Not assigned' : '');
 }
 
 function staffCategory(staff) {
+  // the staff type chosen in Add Staff decides; admins count as General Staff
+  if (staff.staffType && staff.staffType !== 'admin' && staff.staffTypeLabel) return staff.staffTypeLabel;
+  if (staff.staffType === 'admin') return 'General Staff / Others';
   const raw = `${staff.roleLabel || ''} ${staff.name || ''} ${staff.role || ''}`.toLowerCase();
   if (staff.role === 'teacher' || raw.includes('teacher')) return 'Teacher';
   if (raw.includes('account') || raw.includes('bursar') || raw.includes('bursary')) return 'Accountant/Bursary Officer';
@@ -1139,37 +1011,7 @@ function staffFilterIcon(category) {
   return icons[category] || 'P';
 }
 
-function setStaffFilter(category) {
-  state.staffFilter = category;
-  document.querySelectorAll('.staff-filter-pill').forEach(btn => {
-    btn.classList.toggle('active', btn.dataset.category === category);
-  });
-  filterStaff();
-}
 
-function exportStaffList() {
-  const rows = [['Name', 'Staff ID', 'Type', 'Designation', 'Assignments', 'Status']];
-  (state.setup.staff || []).forEach(staff => {
-    rows.push([
-      staff.name,
-      staff.id,
-      staffCategory(staff),
-      staff.roleLabel || '',
-      staffAssignments(staff),
-      'ON',
-    ]);
-  });
-  const csv = rows.map(row => row.map(value => `"${String(value ?? '').replace(/"/g, '""')}"`).join(',')).join('\r\n');
-  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = 'staff-employees.csv';
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  URL.revokeObjectURL(url);
-}
 
 function populateGradebookControls() {
   const sessionSelect = document.getElementById('gb-session');
@@ -1185,8 +1027,6 @@ function populateGradebookControls() {
     (state.setup.examTypes || []).map(exam => `<option value="${escapeHtml(exam)}">${escapeHtml(exam)}</option>`).join('');
   classSelect.innerHTML = '<option value="">Select class...</option>' +
     (state.setup.classes || []).map(cls => `<option value="${escapeHtml(cls.code)}">${escapeHtml(cls.label)}</option>`).join('');
-  if (subjectSelect) subjectSelect.innerHTML = '<option value="">All Subjects</option>' +
-    (state.setup.subjects || []).map(s => `<option value="${s.id}">${escapeHtml(s.name)}</option>`).join('');
   gbLoadArms();
 }
 
@@ -1195,6 +1035,7 @@ function gbLoadArms() {
   const armSel = document.getElementById('gb-arm');
   const label = document.getElementById('gb-arm-label');
   if (!armSel) return;
+  fillSubjectsForClass('gb-subject', classCode, 'All Subjects');
   const hasArms = (state.setup.classArms || []).some(a => a.classCode === classCode);
   armSel.innerHTML = hasArms ? attArmOptions(classCode, '— All Arms —') : '<option value="">— No Arms —</option>';
   armSel.disabled = !hasArms;
@@ -1218,16 +1059,9 @@ function gradebookSelection() {
   };
 }
 
-function findGradebookBatch(selection) {
-  return (state.setup.resultBatches || []).find(batch =>
-    batch.classCode === selection.classCode
-    && batch.examType === selection.examType
-    && batch.subjectName === selection.subjectName
-  );
-}
-
 function gradebookIsPublished(selection) {
-  return (state.setup.publications || []).some(row => row.classCode === selection.classCode && row.examType === selection.examType);
+  // current term only (publications is a recent-activity list across all terms)
+  return (state.setup.publishedResults || []).some(row => row.classCode === selection.classCode && row.examType === selection.examType);
 }
 
 function updateGradebookSummary(selection, batch) {
@@ -1237,7 +1071,6 @@ function updateGradebookSummary(selection, batch) {
   const stateBox = document.getElementById('gb-readonly-box');
   const unpublish = document.getElementById('gb-unpublish-btn');
   const subjects = batch?.subjects || [];
-  const allVetted = subjects.length > 0 && subjects.every(subject => subject.vettedAt);
   if (classText) classText.textContent = `${selection.classLabel} Students`;
   if (subjectText) subjectText.textContent = selection.subjectName
     ? `Score Entry for ${selection.subjectName}`
@@ -1250,12 +1083,12 @@ function updateGradebookSummary(selection, batch) {
   }
   if (unpublish) {
     unpublish.style.display = published ? '' : 'none';
-    unpublish.textContent = '🔓 Unpublish this Result';
+    unpublish.textContent = 'Unpublish this Result';
   }
   const saved = document.getElementById('gb-batch-status');
   if (saved) {
     saved.textContent = batch && subjects.length
-      ? `${allVetted ? 'Vetted' : 'Uploaded'} across ${subjects.length} subject${subjects.length === 1 ? '' : 's'}`
+      ? `Uploaded across ${subjects.length} subject${subjects.length === 1 ? '' : 's'}`
       : 'No uploaded score batch found for this selection yet.';
   }
 }
@@ -1346,20 +1179,20 @@ function renderGradebookTable(selection = gradebookSelection(), gradebook = stat
     const examScaled = exam !== '' ? pctToScaled(exam, examMax) : '';
     const totalDisplay = isAbsent ? 'ABS' : isExcluded ? 'Excluded' : (total === '' ? '-' : escapeHtml(String(total)));
     return `
-      <tr class="${isExcluded ? 'gb-row-excluded' : ''}" data-student-id="${escapeHtml(student.id)}" data-batch-id="${escapeHtml(String(subject.batchId))}" data-search="${escapeHtml(`${student.name} ${student.id} ${subject.name}`.toLowerCase())}">
+      <tr class="${isExcluded ? 'gb-row-excluded' : ''}" data-student-id="${escapeHtml(student.id)}" data-batch-id="${subject.batchId || ''}" data-subject-id="${subject.id}" data-search="${escapeHtml(`${student.name} ${student.id} ${subject.name}`.toLowerCase())}">
         <td>${++rowIndex}</td>
         <td><strong>${escapeHtml(student.name)}</strong><div class="gb-student-id">${escapeHtml(student.id)}</div></td>
         <td>${escapeHtml(subject.name)}</td>
         <td>
           <div style="display:flex;align-items:center;gap:4px;">
-            <input class="gb-score-input" type="number" min="0" max="${caMax}" value="${escapeHtml(String(ca))}" data-score="ca" ${locked ? 'disabled' : ''}>
+            <input class="gb-score-input score-field" type="text" inputmode="numeric" autocomplete="off" data-max="${caMax}" data-col="ca" value="${escapeHtml(String(ca))}" data-score="ca" ${locked ? 'disabled' : ''}>
             <span class="gb-score-pct-label" style="display:${pctMode ? '' : 'none'};font-size:11px;color:var(--text-3);">%</span>
           </div>
           <div class="gb-score-scaled" style="display:${pctMode ? '' : 'none'};font-size:11px;color:var(--text-3);padding-left:4px;">${caScaled}</div>
         </td>
         <td class="gb-exam-column" style="display:${isFinal ? '' : 'none'};">
           <div style="display:flex;align-items:center;gap:4px;">
-            <input class="gb-score-input gb-exam-input" type="number" min="0" max="${examMax}" value="${escapeHtml(String(exam))}" data-score="exam" ${locked ? 'disabled' : ''}>
+            <input class="gb-score-input gb-exam-input score-field" type="text" inputmode="numeric" autocomplete="off" data-max="${examMax}" data-col="exam" value="${escapeHtml(String(exam))}" data-score="exam" ${locked ? 'disabled' : ''}>
             <span class="gb-score-pct-label" style="display:${pctMode ? '' : 'none'};font-size:11px;color:var(--text-3);">%</span>
           </div>
           <div class="gb-score-scaled" style="display:${pctMode ? '' : 'none'};font-size:11px;color:var(--text-3);padding-left:4px;">${examScaled}</div>
@@ -1368,8 +1201,8 @@ function renderGradebookTable(selection = gradebookSelection(), gradebook = stat
         <td class="gb-grade-cell" style="display:${gradeCol ? '' : 'none'};">${grade}</td>
         <td><input class="gb-comment-input" readonly></td>
         <td><input class="gb-comment-input" readonly></td>
-        <td><button class="gb-flag absent ${isAbsent ? 'active' : ''}" type="button" onclick="toggleGradebookFlag('${escapeHtml(student.id)}', ${subject.batchId}, 'absent', ${isAbsent ? 'false' : 'true'})" ${published || isExcluded ? 'disabled' : ''}><span></span>${isAbsent ? 'Unmark' : 'Absent'}</button></td>
-        <td><button class="gb-flag exclude ${isExcluded ? 'active' : ''}" type="button" onclick="toggleGradebookFlag('${escapeHtml(student.id)}', ${subject.batchId}, 'excluded', ${isExcluded ? 'false' : 'true'})" ${published ? 'disabled' : ''}><span></span>${isExcluded ? 'Include' : 'Exclude'}</button></td>
+        <td><button class="gb-flag absent ${isAbsent ? 'active' : ''}" type="button" onclick="toggleGradebookFlag(${jsArg(student.id)}, ${subject.batchId || 0}, 'absent', ${isAbsent ? 'false' : 'true'}, ${subject.id})" ${published || isExcluded ? 'disabled' : ''}><span></span>${isAbsent ? 'Unmark' : 'Absent'}</button></td>
+        <td><button class="gb-flag exclude ${isExcluded ? 'active' : ''}" type="button" onclick="toggleGradebookFlag(${jsArg(student.id)}, ${subject.batchId || 0}, 'excluded', ${isExcluded ? 'false' : 'true'}, ${subject.id})" ${published ? 'disabled' : ''}><span></span>${isExcluded ? 'Include' : 'Exclude'}</button></td>
       </tr>`;
   })).join('');
   tbody.querySelectorAll('input[data-score]').forEach(input => {
@@ -1400,7 +1233,8 @@ async function saveGradebookScore(input) {
         classCode: selection.classCode,
         examType: selection.examType,
         entries: [{
-          batchId: Number(row.dataset.batchId),
+          batchId: Number(row.dataset.batchId) || null,
+          subjectId: Number(row.dataset.subjectId),
           studentId: row.dataset.studentId,
           ca: row.querySelector('[data-score="ca"]')?.value ?? '',
           exam: selection.examType === 'Final Exam' ? (row.querySelector('[data-score="exam"]')?.value ?? '') : null,
@@ -1408,6 +1242,16 @@ async function saveGradebookScore(input) {
       }),
     });
     state.gradebookBatch = data.gradebook;
+    if (!row.dataset.batchId) {
+      // first score for this subject started its batch: re-draw so every row of
+      // the subject knows it (Absent/Exclude become available), keeping focus
+      const focus = { student: row.dataset.studentId, subject: row.dataset.subjectId, field: input.dataset.score };
+      renderGradebookTable();
+      const again = document.querySelector(`tr[data-student-id="${focus.student}"][data-subject-id="${focus.subject}"] [data-score="${focus.field}"]`);
+      if (again) { again.focus(); const v = again.value; again.value = ''; again.value = v; }
+      if (status) status.textContent = 'Score saved.';
+      return;
+    }
     const ca = row.querySelector('[data-score="ca"]')?.value ?? '';
     const exam = selection.examType === 'Final Exam' ? (row.querySelector('[data-score="exam"]')?.value ?? '') : '';
     const total = ca !== '' && (selection.examType !== 'Final Exam' || exam !== '')
@@ -1415,18 +1259,19 @@ async function saveGradebookScore(input) {
       : '-';
     const totalCell = row.querySelector('.gb-total');
     if (totalCell) totalCell.textContent = String(total);
-    if (status) status.textContent = 'Score saved. Results must be vetted again before publishing.';
+    if (status) status.textContent = 'Score saved.';
   } catch (err) {
     if (status) status.textContent = `Could not save score: ${err.message}`;
     showToast(err.message, 'warn');
   }
 }
 
-async function toggleGradebookFlag(studentId, batchId, field, value) {
+async function toggleGradebookFlag(studentId, batchId, field, value, subjectId) {
+  const selection = gradebookSelection();
   try {
     const data = await apiFetch('/api/admin/gradebook/entries/flag', {
       method: 'PUT',
-      body: JSON.stringify({ batchId, studentId, field, value }),
+      body: JSON.stringify({ batchId, studentId, field, value, subjectId, classCode: selection.classCode, examType: selection.examType }),
     });
     state.gradebookBatch = data.gradebook;
     renderGradebookTable();
@@ -1469,8 +1314,9 @@ function toggleOfflinePanel() {
 function exportBroadsheetCsv() {
   const selection = gradebookSelection();
   const rows = [['Subject', 'Student', 'Student ID', 'CA', 'Examination', 'Total Score']];
-  (state.setup.subjects || []).forEach(subject => {
-    (state.setup.students || []).forEach(stu => {
+  if (!selection.classCode) { showToast('Select a class first'); return; }
+  subjectsForClass(selection.classCode).forEach(subject => {
+    (state.setup.students || []).filter(stu => stu.classCode === selection.classCode).forEach(stu => {
       rows.push([subject.name, stu.name, stu.id, '', '', '']);
     });
   });
@@ -1583,10 +1429,10 @@ function renderCognitiveTable() {
     <tr data-search="${escapeHtml(`${student.name} ${student.id} ${selection.classLabel}`.toLowerCase())}">
       <td>${index + 1}</td>
       <td><strong>${escapeHtml(student.name)}</strong></td>
-      <td class="cog-reg">${escapeHtml(student.id)}</td>
+      <td class="cog-reg">${escapeHtml(student.regNo || student.id)}</td>
       <td>${escapeHtml(cognitiveClassLabel(selection))}</td>
-      <td><button type="button" class="cog-action-btn" title="View Student Cognitive Skills" onclick="openCognitiveSkillsModal('${escapeHtml(student.id)}', false)"><span class="cog-action-icon view"></span></button></td>
-      <td><button type="button" class="cog-action-btn edit" title="Update Student Cognitive Skills Record" onclick="openCognitiveSkillsModal('${escapeHtml(student.id)}', true)"><span class="cog-action-icon edit"></span></button></td>
+      <td><button type="button" class="cog-action-btn" title="View Student Cognitive Skills" onclick="openCognitiveSkillsModal(${jsArg(student.id)}, false)"><span class="cog-action-icon view"></span></button></td>
+      <td><button type="button" class="cog-action-btn edit" title="Update Student Cognitive Skills Record" onclick="openCognitiveSkillsModal(${jsArg(student.id)}, true)"><span class="cog-action-icon edit"></span></button></td>
     </tr>`).join('');
   filterCognitiveRows();
 }
@@ -1630,7 +1476,7 @@ function renderCognitiveModalBody(student, rating, editMode, selection) {
   const infoRows = [
     ['Name',              student.name],
     ['Registration No.',  student.id],
-    ['Gender',            student.gender || '—'],
+    ['Gender',            genderLabel(student.gender)],
     ['Current Class',     classLabel],
     ['Exam Type',         selection.examType],
     ['Avg Score',         student.avg != null ? student.avg + '%' : '—'],
@@ -1660,15 +1506,15 @@ function renderCognitiveModalBody(student, rating, editMode, selection) {
         </div>
       </div>
       <div class="cog-student-icons">
-        <span title="Email">✉</span>
-        <span title="Message">💬</span>
+        <span title="Email"><svg class="btn-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><rect x="2" y="3.5" width="12" height="9" rx="1.2"/><path d="M2.5 4.5L8 9l5.5-4.5"/></svg></span>
+        <span title="Message"><svg class="btn-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="M2.5 3h11a1 1 0 0 1 1 1v6.5a1 1 0 0 1-1 1H7l-3 2.5v-2.5H2.5a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1z"/></svg></span>
       </div>
       <table class="cog-info-table">
         ${infoRows.map(([k, v]) => `<tr><td>${escapeHtml(k)}</td><td>${escapeHtml(String(v))}</td></tr>`).join('')}
       </table>
       <div class="cog-panel-actions">
-        <button class="cog-profile-btn">Go to profile page ›</button>
-        <button class="cog-print-btn" onclick="window.print()">🖨 Print</button>
+        <button class="cog-profile-btn">Go to profile page</button>
+        <button class="cog-print-btn" onclick="window.print()">Print</button>
       </div>
     </div>`;
 
@@ -1729,22 +1575,6 @@ function renderCognitiveSkillTable(group, rating, editMode, barIcon) {
         <tbody>${rows}</tbody>
       </table>
     </div>`;
-}
-
-function renderCognitiveSkillGroups(rating, editMode) {
-  return SKILL_GROUPS.map(group => `
-    <div class="cog-skill-group">
-      <div class="cog-skill-group-head">
-        <strong>${escapeHtml(group.title)}</strong>
-        <span>Scale 1-5</span>
-      </div>
-      <div class="cog-skill-grid">
-        ${group.skills.map(([key, label]) => {
-          const value = rating[group.key]?.[key] ?? '';
-          return `<div class="cog-skill-row"><span>${escapeHtml(label)}</span><strong>${value ? escapeHtml(String(value)) : '-'}</strong></div>`;
-        }).join('')}
-      </div>
-    </div>`).join('');
 }
 
 function closeCognitiveModal() {
@@ -1820,21 +1650,17 @@ function renderEmailQueue() {
 function populateAdminControls() {
   const teacherSelect = document.getElementById('assign-teacher');
   const classSelect = document.getElementById('assign-class');
-  const subjectSelect = document.getElementById('assign-subject');
 
   if (teacherSelect) {
     teacherSelect.innerHTML = '<option value="">Select teacher...</option>' + state.setup.teachers.map(teacher =>
+      teacher.teacherType === 'class_teacher' ?
       `<option value="${escapeHtml(teacher.id)}">${escapeHtml(teacher.name)} (${escapeHtml(teacher.id)})</option>`
+      : ''
     ).join('');
   }
   if (classSelect) {
     classSelect.innerHTML = '<option value="">Select class...</option>' + state.setup.classes.map(cls =>
       `<option value="${escapeHtml(cls.code)}">${escapeHtml(cls.label)}</option>`
-    ).join('');
-  }
-  if (subjectSelect) {
-    subjectSelect.innerHTML = '<option value="">Select subject...</option>' + state.setup.subjects.map(subject =>
-      `<option value="${subject.id}">${escapeHtml(subject.name)}</option>`
     ).join('');
   }
 
@@ -1866,12 +1692,6 @@ function populateAdminControls() {
     ).join('');
     publishExamSelect.value = 'Mid-Term Exam';
   }
-  const signatureTeacherSelect = document.getElementById('signature-teacher');
-  if (signatureTeacherSelect) {
-    signatureTeacherSelect.innerHTML = '<option value="">Select teacher...</option>' + state.setup.teachers.map(teacher =>
-      `<option value="${escapeHtml(teacher.id)}">${escapeHtml(teacher.name)} (${escapeHtml(teacher.id)})</option>`
-    ).join('');
-  }
   const assetStudentSelect = document.getElementById('asset-student');
   if (assetStudentSelect) {
     assetStudentSelect.innerHTML = '<option value="">Select student...</option>' + state.setup.students.map(student =>
@@ -1881,61 +1701,140 @@ function populateAdminControls() {
   syncStudentAssetFields();
 }
 
-function teacherTypeLabel(type) {
-  return type === 'subject_teacher' ? 'Subject Teacher' : 'Class Teacher';
-}
-
 function renderAssignments() {
   const tbody = document.getElementById('assignment-tbody');
   const summary = document.getElementById('setup-summary');
   if (!tbody) return;
-  summary.textContent = `${state.setup.academic.sessionLabel} - ${state.setup.academic.termLabel} - ${state.setup.assignments.length} assignments`;
-  tbody.innerHTML = state.setup.assignments.map(assignment => `
+  const grouped = new Map();
+  (state.setup.assignments || []).filter(assignment => assignment.teacherType === 'class_teacher').forEach(assignment => {
+    const key = `${assignment.teacherId}|${assignment.classCode}`;
+    if (!grouped.has(key)) grouped.set(key, { ...assignment });
+  });
+  const assignments = [...grouped.values()];
+  summary.textContent = `${state.setup.academic.sessionLabel} - ${state.setup.academic.termLabel} - ${assignments.length} class assignments`;
+  tbody.innerHTML = assignments.map(assignment => `
     <tr>
       <td><strong>${escapeHtml(assignment.teacherName)}</strong><div style="font-size:10px;color:var(--text-3);font-family:'DM Mono',monospace;">${escapeHtml(assignment.teacherId)}</div></td>
-      <td style="color:var(--text-2);">${teacherTypeLabel(assignment.teacherType)}</td>
       <td style="color:var(--text-2);">${escapeHtml(assignment.classLabel)}</td>
-      <td style="color:var(--text-2);">${escapeHtml(assignment.subjectName)}</td>
-      <td style="display:flex;gap:6px;flex-wrap:wrap;"><button class="post-btn" style="padding:6px 10px;" onclick="editAssignment(${assignment.id})">Edit</button><button class="ann-del" style="font-size:11px;" onclick="deleteAssignment(${assignment.id})">Delete</button></td>
+      <td><button class="post-btn" style="padding:6px 10px;" onclick="editClassTeacherAssignment(${jsArg(assignment.classCode)})">Change Teacher</button></td>
     </tr>`).join('');
+  renderClassTeacherSubjects();
 }
 
-function editAssignment(id) {
-  const assignment = state.setup.assignments.find(item => Number(item.id) === Number(id));
-  if (!assignment) return;
-  state.editingAssignmentId = assignment.id;
-  document.getElementById('assign-teacher').value = assignment.teacherId;
-  document.getElementById('assign-type').value = assignment.teacherType;
-  document.getElementById('assign-class').value = assignment.classCode;
-  document.getElementById('assign-subject').value = assignment.subjectId;
-  document.getElementById('assign-save-label').textContent = 'Update Assignment';
+// ── Class Teacher Subjects: which subjects the class teacher handles in each class ──
+// The admin ticks them per class; every other subject in the class goes to a
+// subject teacher. Moving a subject either way takes its saved results with it.
+// the class's subjects, plus any the class teacher already has that aren't on its list
+const classSubjectList = classCode => {
+  const ids = new Set((state.setup.classSubjects || []).filter(row => row.classCode === classCode).map(row => Number(row.subjectId)));
+  ((state.setup.classTeacherSubjects || []).find(row => row.classCode === classCode)?.subjectIds || []).forEach(id => ids.add(Number(id)));
+  return (state.setup.subjects || []).filter(subject => ids.has(Number(subject.id)));
+};
+const classTeacherOf = classCode => (state.setup.assignments || []).find(a => a.classCode === classCode && a.teacherType === 'class_teacher');
+const subjectTeachersOf = (classCode, subjectId) => [...new Set((state.setup.assignments || [])
+  .filter(a => a.classCode === classCode && Number(a.subjectId) === Number(subjectId) && a.teacherType === 'subject_teacher').map(a => a.teacherName))];
+
+function renderClassTeacherSubjects() {
+  const tbody = document.getElementById('ct-subjects-tbody');
+  if (!tbody) return;
+  const classes = (state.setup.classes || []).filter(c => !c.archived && classSubjectList(c.code).length);
+  tbody.innerHTML = classes.map(c => {
+    const names = classSubjectList(c.code).filter(s => classTeacherHandles(c.code, s.id)).map(s => s.name);
+    return `<tr>
+      <td><strong>${escapeHtml(c.label)}</strong></td>
+      <td>${classTeacherOf(c.code) ? escapeHtml(classTeacherOf(c.code).teacherName) : '<span style="color:var(--text-3);">No class teacher yet</span>'}</td>
+      <td style="color:var(--text-2);">${names.length ? escapeHtml(names.join(', ')) : '<span style="color:var(--text-3);">None (all go to subject teachers)</span>'}</td>
+      <td><button class="post-btn" style="padding:6px 10px;" onclick="openClassTeacherSubjects(${jsArg(c.code)})">Change subjects</button></td>
+    </tr>`;
+  }).join('') || '<tr><td colspan="4" style="padding:18px;color:var(--text-3);">No classes with subjects yet.</td></tr>';
+}
+
+function openClassTeacherSubjects(classCode) {
+  const cls = (state.setup.classes || []).find(c => c.code === classCode);
+  const teacher = classTeacherOf(classCode);
+  const subjectTeachers = (state.setup.teachers || []).filter(t => t.teacherType === 'subject_teacher');
+  // who would naturally take a subject back: whoever teaches it in another class
+  const usualTeacher = subjectId => (state.setup.assignments || []).find(a => Number(a.subjectId) === Number(subjectId) && a.teacherType === 'subject_teacher')?.teacherId || '';
+  const modal = document.createElement('div');
+  modal.className = 'en-modal';
+  modal.id = 'ct-subjects-modal';
+  modal.style.display = 'flex';
+  modal.innerHTML = `<div class="en-modal-box"><div class="en-modal-head"><span>Subjects the class teacher handles · ${escapeHtml(cls?.label || classCode)}</span><button class="en-x" onclick="this.closest('.en-modal').remove()">&times;</button></div>
+    <div class="en-modal-body">
+      <div class="en-hint">Class teacher: <strong>${teacher ? escapeHtml(teacher.teacherName) : 'none yet'}</strong>. Tick the subjects they handle in this class; the rest go to subject teachers. Saved results always move with the subject.</div>
+      <div class="ct-subject-list">${classSubjectList(classCode).map(s => {
+        const ticked = classTeacherHandles(classCode, s.id);
+        const others = subjectTeachersOf(classCode, s.id);
+        return `<div class="ct-subject-row" data-id="${s.id}" data-was="${ticked ? 1 : 0}">
+          <label class="en-check"><input type="checkbox" ${ticked ? 'checked' : ''} onchange="ctSubjectChanged(this)"> <strong>${escapeHtml(s.name)}</strong></label>
+          <span class="en-hint ct-now">${ticked ? 'Class teacher' : others.length ? `Now: ${escapeHtml(others.join(', '))}` : 'No teacher yet'}</span>
+          <span class="ct-handover" style="display:none;">Who teaches it now? <select class="ctrl-select" style="width:auto;min-width:180px;"><option value="">Nobody for now</option>${subjectTeachers.map(t => `<option value="${escapeHtml(t.id)}"${t.id === usualTeacher(s.id) ? ' selected' : ''}>${escapeHtml(t.name)}</option>`).join('')}</select></span>
+          <span class="en-hint ct-moves" style="display:none;">${others.length ? `Moves from ${escapeHtml(others.join(', '))} to the class teacher` : 'Goes to the class teacher'}</span>
+        </div>`;
+      }).join('')}</div>
+      <div id="ct-subjects-error" style="color:var(--red, #dc2626);font-size:12.5px;min-height:16px;"></div>
+    </div>
+    <div class="en-modal-foot"><button class="ann-del" onclick="this.closest('.en-modal').remove()">Cancel</button><button class="post-btn" id="ct-subjects-save" onclick="saveClassTeacherSubjects(${jsArg(classCode)})">Save</button></div></div>`;
+  document.body.appendChild(modal);
+}
+
+// unticking asks who takes the subject over; ticking says it moves to the class teacher
+function ctSubjectChanged(input) {
+  const row = input.closest('.ct-subject-row');
+  const was = row.dataset.was === '1';
+  row.querySelector('.ct-handover').style.display = was && !input.checked ? '' : 'none';
+  row.querySelector('.ct-moves').style.display = !was && input.checked ? '' : 'none';
+  row.querySelector('.ct-now').style.display = was === input.checked ? '' : 'none';
+}
+
+async function saveClassTeacherSubjects(classCode) {
+  const rows = [...document.querySelectorAll('#ct-subjects-modal .ct-subject-row')];
+  const subjectIds = rows.filter(r => r.querySelector('input').checked).map(r => Number(r.dataset.id));
+  const handover = {};
+  rows.filter(r => r.dataset.was === '1' && !r.querySelector('input').checked).forEach(r => { handover[r.dataset.id] = r.querySelector('select').value; });
+  const btn = document.getElementById('ct-subjects-save');
+  btn.disabled = true;
+  try {
+    const data = await apiFetch('/api/admin/class-teacher-subjects', { method: 'POST', body: JSON.stringify({ classCode, subjectIds, handover }) });
+    state.setup = data.setup;
+    document.getElementById('ct-subjects-modal')?.remove();
+    populateStaff();
+    populateAdminControls();
+    renderAssignments();
+    showToast(data.notes?.length ? `Saved. ${data.notes.join(' ')}` : 'Class teacher subjects saved', data.notes?.length ? 'warn' : '');
+  } catch (err) {
+    btn.disabled = false;
+    document.getElementById('ct-subjects-error').textContent = err.message;
+  }
+}
+
+function editClassTeacherAssignment(classCode) {
+  document.getElementById('assign-class').value = classCode;
+  document.getElementById('assign-teacher').value = '';
+  document.getElementById('assign-save-label').textContent = 'Assign / Replace Class Teacher';
+  document.getElementById('assign-teacher')?.focus();
 }
 
 function clearAssignmentForm() {
-  state.editingAssignmentId = null;
-  ['assign-teacher', 'assign-class', 'assign-subject'].forEach(id => {
+  ['assign-teacher', 'assign-class'].forEach(id => {
     const el = document.getElementById(id);
     if (el) el.value = '';
   });
-  document.getElementById('assign-type').value = 'class_teacher';
   document.getElementById('assign-save-label').textContent = 'Save Assignment';
 }
 
 async function saveAssignment() {
   const payload = {
-    id: state.editingAssignmentId,
     teacherId: document.getElementById('assign-teacher').value,
-    teacherType: document.getElementById('assign-type').value,
     classCode: document.getElementById('assign-class').value,
-    subjectId: Number(document.getElementById('assign-subject').value),
   };
-  if (!payload.teacherId || !payload.classCode || !payload.subjectId) {
-    showToast('Choose a teacher, class, and subject');
+  if (!payload.teacherId || !payload.classCode) {
+    showToast('Choose a class teacher and class');
     return;
   }
   try {
-    const data = await apiFetch('/api/admin/teacher-assignments', {
-      method: state.editingAssignmentId ? 'PUT' : 'POST',
+    const data = await apiFetch('/api/admin/class-teacher-assignments', {
+      method: 'POST',
       body: JSON.stringify(payload),
     });
     state.setup = data.setup;
@@ -1943,7 +1842,7 @@ async function saveAssignment() {
     populateAdminControls();
     renderAssignments();
     clearAssignmentForm();
-    showToast('Assignment saved');
+    showToast('Class teacher assigned');
   } catch (err) {
     showToast(err.message);
   }
@@ -1961,132 +1860,6 @@ async function deleteAssignment(id) {
   } catch (err) {
     showToast(err.message);
   }
-}
-
-function renderResultBatches() {
-  const tbody = document.getElementById('vetting-tbody');
-  if (!tbody) return;
-  const batches = state.setup.resultBatches || [];
-  if (!batches.length) {
-    tbody.innerHTML = '<tr><td colspan="7" style="color:var(--text-3);padding:16px;">No teacher result submissions yet.</td></tr>';
-    renderBatchReviewPanel();
-    return;
-  }
-  tbody.innerHTML = batches.map(batch => `
-    <tr>
-      <td>${escapeHtml(batch.classLabel)}</td>
-      <td>${escapeHtml(batch.examType)}</td>
-      <td>${escapeHtml(batch.subjectName)}</td>
-      <td>${escapeHtml(batch.teacherName)}</td>
-      <td style="font-family:'DM Mono',monospace;">${batch.entryCount}</td>
-      <td style="color:${batch.vettedAt ? 'var(--green)' : 'var(--amber)'};">${batch.vettedAt ? `Vetted ${escapeHtml(batch.vettedAt)}` : 'Pending vetting'}</td>
-      <td><button class="post-btn" style="padding:6px 10px;" onclick="openBatchReview(${batch.id})">${batch.vettedAt ? 'View' : 'Review'}</button></td>
-    </tr>`).join('');
-  renderBatchReviewPanel();
-}
-
-function batchScoreColumns(examType) {
-  if (examType === 'Final Exam') return ['CA (30)', 'Exam (70)', 'Total (100)'];
-  return ['CA (30)', 'Total (30)'];
-}
-
-function renderBatchReviewPanel() {
-  const panel = document.getElementById('batch-review-panel');
-  if (!panel) return;
-  const batch = state.batchReview;
-  if (!batch) {
-    panel.innerHTML = `
-      <div class="card-head"><span class="card-title">Review Uploaded Results</span></div>
-      <div class="card-body" style="font-size:12px;color:var(--text-3);line-height:1.55;">
-        Select <strong>Review</strong> beside a teacher upload to see every student's score before vetting it.
-      </div>`;
-    return;
-  }
-
-  const isCurrent = (state.setup.resultBatches || []).some(item => Number(item.id) === Number(batch.id));
-  if (!isCurrent) {
-    state.batchReview = null;
-    state.reviewingBatchId = null;
-    renderBatchReviewPanel();
-    return;
-  }
-
-  const columns = batchScoreColumns(batch.examType);
-  const rows = batch.entries || [];
-  const statusText = batch.vettedAt ? `Vetted ${batch.vettedAt}` : 'Pending admin vetting';
-  const statusColor = batch.vettedAt ? 'var(--green)' : 'var(--amber)';
-  const entryRows = rows.length ? rows.map((entry, index) => {
-    const scoreCells = batch.examType === 'Final Exam'
-      ? `<td style="text-align:center;font-family:'DM Mono',monospace;">${entry.ca ?? '-'}</td><td style="text-align:center;font-family:'DM Mono',monospace;">${entry.exam ?? '-'}</td><td style="text-align:center;font-family:'DM Mono',monospace;font-weight:700;">${entry.total ?? '-'}</td>`
-      : `<td style="text-align:center;font-family:'DM Mono',monospace;">${entry.ca ?? '-'}</td><td style="text-align:center;font-family:'DM Mono',monospace;font-weight:700;">${entry.total ?? '-'}</td>`;
-    return `
-      <tr>
-        <td style="font-family:'DM Mono',monospace;color:var(--text-3);">${index + 1}</td>
-        <td><strong>${escapeHtml(entry.studentName)}</strong><div style="font-size:10px;color:var(--text-3);font-family:'DM Mono',monospace;">${escapeHtml(entry.studentId)}</div></td>
-        <td style="color:var(--text-3);">${escapeHtml(entry.gender === 'F' ? 'Female' : entry.gender === 'M' ? 'Male' : entry.gender || '-')}</td>
-        ${scoreCells}
-      </tr>`;
-  }).join('') : `<tr><td colspan="${columns.length + 3}" style="padding:14px;color:var(--text-3);">No student scores were found in this upload.</td></tr>`;
-
-  panel.innerHTML = `
-    <div class="card-head">
-      <span class="card-title">Review Uploaded Results</span>
-      <button class="post-btn" style="padding:6px 10px;background:var(--black-3);" onclick="closeBatchReview()">Close</button>
-    </div>
-    <div class="card-body">
-      <div style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin-bottom:12px;">
-        <div><div style="font-size:10px;color:var(--text-3);text-transform:uppercase;">Class</div><strong>${escapeHtml(batch.classLabel)}</strong></div>
-        <div><div style="font-size:10px;color:var(--text-3);text-transform:uppercase;">Exam</div><strong>${escapeHtml(batch.examType)}</strong></div>
-        <div><div style="font-size:10px;color:var(--text-3);text-transform:uppercase;">Subject</div><strong>${escapeHtml(batch.subjectName)}</strong></div>
-        <div><div style="font-size:10px;color:var(--text-3);text-transform:uppercase;">Teacher</div><strong>${escapeHtml(batch.teacherName)}</strong></div>
-      </div>
-      <div style="display:flex;justify-content:space-between;gap:12px;align-items:center;margin-bottom:12px;flex-wrap:wrap;">
-        <div style="font-size:11px;color:var(--text-3);">Uploaded ${escapeHtml(batch.savedAt || '-')} • ${rows.length} student score${rows.length === 1 ? '' : 's'}</div>
-        <div style="font-size:12px;font-weight:700;color:${statusColor};">${escapeHtml(statusText)}</div>
-      </div>
-      <div style="overflow-x:auto;border:1px solid var(--black-4);border-radius:var(--radius-sm);">
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th style="width:42px;">#</th>
-              <th>Student</th>
-              <th>Gender</th>
-              ${columns.map(column => `<th style="text-align:center;">${escapeHtml(column)}</th>`).join('')}
-            </tr>
-          </thead>
-          <tbody>${entryRows}</tbody>
-        </table>
-      </div>
-      <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:14px;flex-wrap:wrap;">
-        ${batch.vettedAt
-          ? '<span style="font-size:12px;color:var(--text-3);align-self:center;">This upload is ready for publishing.</span>'
-          : `<button class="post-btn" onclick="vetReviewedBatch()">Vet Reviewed Upload</button>`}
-      </div>
-    </div>`;
-}
-
-async function openBatchReview(id) {
-  state.reviewingBatchId = Number(id);
-  const panel = document.getElementById('batch-review-panel');
-  if (panel) {
-    panel.innerHTML = `
-      <div class="card-head"><span class="card-title">Review Uploaded Results</span></div>
-      <div class="card-body" style="font-size:12px;color:var(--text-3);">Loading uploaded student scores...</div>`;
-  }
-  try {
-    const data = await apiFetch(`/api/admin/result-batches/${id}`);
-    state.batchReview = data.batch;
-    renderBatchReviewPanel();
-    document.getElementById('batch-review-panel')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-  } catch (err) {
-    showToast(err.message);
-  }
-}
-
-function closeBatchReview() {
-  state.reviewingBatchId = null;
-  state.batchReview = null;
-  renderBatchReviewPanel();
 }
 
 function renderPublications() {
@@ -2142,85 +1915,50 @@ function renderEmailConfigStatus() {
     </div>`;
 }
 
-async function vetReviewedBatch() {
-  const id = state.batchReview?.id || state.reviewingBatchId;
-  if (!id) return showToast('Choose an upload to review first');
-  try {
-    const data = await apiFetch(`/api/admin/result-batches/${id}/vet`, { method: 'POST' });
-    state.setup = data.setup;
-    renderResultBatches();
-    await openBatchReview(id);
-    showToast('Reviewed result upload vetted');
-  } catch (err) {
-    showToast(err.message);
-  }
+function renderSignaturesPanel() {
+  if (!state.setup) return;
+  renderWatermarkPanel();
 }
 
-async function publishReports() {
-  const payload = {
-    classCode: document.getElementById('publish-class').value,
-    examType: document.getElementById('publish-exam').value,
-  };
-  if (!payload.classCode || !payload.examType) {
-    showToast('Choose a class and exam to publish');
-    return;
-  }
-  try {
-    const data = await apiFetch('/api/admin/reports/publish', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    });
-    state.setup = data.setup;
-    renderPublications();
-    renderEmailQueue();
-    renderEmailConfigStatus();
-    const sent = data.published.filter(row => row.emailStatus === 'sent').length;
-    const notConfigured = data.published.filter(row => row.emailStatus === 'email_not_configured').length;
-    const failed = data.published.filter(row => row.emailStatus === 'email_failed').length;
-    if (sent) showToast(`${data.published.length} report PDFs published, ${sent} emailed`);
-    else if (notConfigured) showToast(`${data.published.length} PDFs published. Email is not configured.`);
-    else if (failed) showToast(`${data.published.length} PDFs published. Email sending failed.`);
-    else showToast(`${data.published.length} report PDFs published`);
-  } catch (err) {
-    showToast(err.message);
-  }
+// Result Sheet Preferences → watermark: shows the current one and lets the
+// admin upload another, go back to the school logo, or have none.
+function renderWatermarkPanel() {
+  const settings = state.setup?.settings || {};
+  const img = document.getElementById('wm-preview-img');
+  if (!img) return;
+  const mode = settings.watermarkMode || 'default';
+  const path = settings.watermarkPath || '';
+  img.style.display = path ? '' : 'none';
+  if (path) img.src = '/' + path;
+  document.getElementById('wm-preview-none').style.display = path ? 'none' : '';
+  document.getElementById('wm-mode-chip').textContent = { default: 'School logo', custom: 'Custom picture', none: 'Off' }[mode];
+  document.getElementById('wm-default-btn').disabled = mode === 'default';
+  document.getElementById('wm-none-btn').disabled = mode === 'none';
 }
 
-async function uploadHeadSignature() {
-  try {
-    const dataUrl = await fileToDataUrl('head-signature-file');
-    if (!dataUrl) return showToast('Choose a head signature image');
-    const data = await apiFetch('/api/admin/signatures', {
-      method: 'POST',
-      body: JSON.stringify({
-        role: 'head',
-        headName: document.getElementById('head-name').value,
-        dataUrl,
-      }),
-    });
-    state.setup = data.setup;
-    document.getElementById('head-signature-file').value = '';
-    showToast('Head signature uploaded');
-  } catch (err) {
-    showToast(err.message);
+async function saveWatermark(action, btn) {
+  const fileInput = document.getElementById('wm-file');
+  let dataUrl = '';
+  if (action === 'upload') {
+    const file = fileInput.files?.[0];
+    if (!file) return showToast('Choose a picture first');
+    try {
+      dataUrl = await imageToSmallDataUrl(file, 900, false);
+    } catch (err) {
+      return showToast(err.message);
+    }
   }
-}
-
-async function uploadTeacherSignature() {
+  btn.disabled = true;
   try {
-    const teacherId = document.getElementById('signature-teacher').value;
-    const dataUrl = await fileToDataUrl('teacher-signature-file');
-    if (!teacherId) return showToast('Choose a teacher');
-    if (!dataUrl) return showToast('Choose a teacher signature image');
-    const data = await apiFetch('/api/admin/signatures', {
-      method: 'POST',
-      body: JSON.stringify({ role: 'teacher', teacherId, dataUrl }),
-    });
+    const data = await apiFetch('/api/admin/watermark', { method: 'POST', body: JSON.stringify({ action, dataUrl }) });
     state.setup = data.setup;
-    document.getElementById('teacher-signature-file').value = '';
-    showToast('Teacher signature uploaded');
+    fileInput.value = '';
+    showToast({ upload: 'Watermark saved', default: 'Watermark set back to the school logo', none: 'Watermark turned off' }[action]);
   } catch (err) {
     showToast(err.message);
+  } finally {
+    btn.disabled = false;
+    renderWatermarkPanel();
   }
 }
 
@@ -2232,224 +1970,298 @@ function syncStudentAssetFields() {
   email.value = student?.parentEmail || '';
 }
 
-async function updateStudentAssets() {
-  const studentId = document.getElementById('asset-student').value;
-  if (!studentId) return showToast('Choose a student');
-  let photoDataUrl = '';
+// ── ADD / EDIT STAFF (4-step pop-up over the staff list) ──
+// "+ Add Staff ▾" picks the staff type, then Bio Data → More Info → Work
+// Details → Next of Kin. Teachers and admins get a portal login; the other
+// types are saved as staff records only.
+const SF_DEFAULT_TYPES = [
+  ['teacher', 'Teacher'], ['accountant', 'Accountant/Bursary Officer'], ['librarian', 'Librarian'],
+  ['registrar', 'Registrar'], ['transport_manager', 'Transport Manager'], ['hostel_manager', 'Hostel Manager'],
+  ['store_manager', 'Store Manager'], ['general_staff', 'General Staff / Others'], ['admin', 'Administrator'],
+].map(([value, label]) => ({ value, label }));
+let sfStep = 1;
+let sfType = 'teacher';
+let sfPhotoDataUrl = '';
+
+function sfStaffTypes() {
+  return state.setup?.staffTypes?.length ? state.setup.staffTypes : SF_DEFAULT_TYPES;
+}
+function sfTypeLabel(type) {
+  return sfStaffTypes().find(item => item.value === type)?.label || 'Staff';
+}
+function sfSignsIn(type) {
+  // accountants / bursary officers sign in to a Finance-only view of the admin portal
+  return type === 'teacher' || type === 'admin' || type === 'accountant';
+}
+
+function toggleAddStaffMenu(event) {
+  event?.stopPropagation();
+  const menu = document.getElementById('sf-add-menu');
+  const button = document.getElementById('sf-add-btn');
+  if (!menu) return;
+  const open = menu.hidden;
+  if (open) {
+    const types = sfStaffTypes();
+    // Administrator sits below a divider, apart from the staff types;
+    // only super admins can add administrators
+    menu.innerHTML = types.filter(t => t.value !== 'admin').map(t =>
+      `<button type="button" role="menuitem" onclick="openStaffForm(${jsArg(t.value)})">${escapeHtml(t.label)}</button>`).join('')
+      + (state.user?.adminLevel === 'admin' ? '' : '<div class="sf-menu-sep"></div>'
+      + `<button type="button" role="menuitem" onclick="openStaffForm('admin')">Administrator</button>`);
+  }
+  menu.hidden = !open;
+  button?.setAttribute('aria-expanded', String(open));
+  if (open) menu.querySelector('button')?.focus();
+}
+document.addEventListener('click', event => {
+  const menu = document.getElementById('sf-add-menu');
+  if (menu && !menu.hidden && !event.target.closest('.sf-add-wrap')) {
+    menu.hidden = true;
+    document.getElementById('sf-add-btn')?.setAttribute('aria-expanded', 'false');
+  }
+});
+
+function sfFillDesignations(selected = '') {
+  const select = document.getElementById('sf-designation');
+  if (!select) return;
+  const list = [...(state.setup?.staffDesignations || [])];
+  if (selected && !list.some(name => name.toLowerCase() === selected.toLowerCase())) list.push(selected);
+  select.innerHTML = '<option value="">Select</option>' + list.map(name => `<option>${escapeHtml(name)}</option>`).join('');
+  select.value = selected;
+}
+
+function sfFillClasses(selected = '') {
+  const select = document.getElementById('sf-class');
+  if (!select) return;
+  select.innerHTML = '<option value="">Select class</option>' + (state.setup?.classes || []).filter(cls => !cls.archived)
+    .map(cls => `<option value="${escapeHtml(cls.code)}">${escapeHtml(cls.label)}</option>`).join('');
+  select.value = selected;
+}
+
+function sfSetPhoto(src) {
+  const frame = document.getElementById('sf-photo-preview');
+  if (!frame) return;
+  frame.querySelector('img')?.remove();
+  frame.querySelector('svg').style.display = src ? 'none' : '';
+  if (src) frame.insertAdjacentHTML('beforeend', `<img src="${escapeHtml(src)}" alt="">`);
+}
+
+async function sfPhotoChosen(input) {
   try {
-    photoDataUrl = await fileToDataUrl('asset-student-photo');
+    sfPhotoDataUrl = await imageToSmallDataUrl(input.files?.[0], 480);
+    sfSetPhoto(sfPhotoDataUrl);
   } catch (err) {
     showToast(err.message);
-    return;
+  } finally {
+    input.value = '';
   }
-  try {
-    const data = await apiFetch(`/api/admin/students/${encodeURIComponent(studentId)}/assets`, {
-      method: 'POST',
-      body: JSON.stringify({
-        parentEmail: document.getElementById('asset-parent-email').value,
-        photoDataUrl,
-      }),
+}
+
+function sfSyncPassword() {
+  const auto = document.getElementById('sf-auto-password')?.checked;
+  const password = document.getElementById('sf-password');
+  if (!password) return;
+  password.disabled = !!auto;
+  if (auto) password.value = '';
+  password.placeholder = auto ? 'A password will be generated' : state.editingStaffId ? 'Leave blank to keep current password' : '';
+}
+
+function sfSyncTeacher() {
+  const classWrap = document.getElementById('sf-class-wrap');
+  if (classWrap) classWrap.style.display = document.getElementById('sf-teacher-type')?.value === 'class_teacher' && !state.editingStaffId ? '' : 'none';
+}
+
+// Shows the parts of step 1 that apply to this staff type
+function sfSyncType() {
+  const modal = document.getElementById('sf-modal');
+  const signsIn = sfSignsIn(sfType);
+  modal.querySelectorAll('.sf-login-only').forEach(el => { el.style.display = signsIn ? '' : 'none'; });
+  modal.querySelectorAll('.sf-records-only').forEach(el => { el.style.display = signsIn ? 'none' : ''; });
+  modal.querySelectorAll('.sf-teacher-only').forEach(el => { el.style.display = sfType === 'teacher' ? '' : 'none'; });
+  const editingRecordOnly = state.editingStaffId && (state.setup.staff || []).find(s => s.id === state.editingStaffId)?.canSignIn === false;
+  document.getElementById('sf-password-label').innerHTML = state.editingStaffId && !editingRecordOnly ? 'Password' : 'Password <span class="sf-req" aria-hidden="true">*</span>';
+  const email = document.getElementById('sf-email');
+  if (state.editingStaffId) delete email.dataset.required; else email.dataset.required = 'Email';
+  document.getElementById('sf-email-label').innerHTML = state.editingStaffId ? 'Email' : 'Email <span class="sf-req" aria-hidden="true">*</span>';
+  const note = modal.querySelector('.sf-records-only');
+  if (note) note.textContent = `${sfTypeLabel(sfType)} staff don’t sign in to the portal. Saving creates their staff record.`;
+  sfSyncPassword();
+  sfSyncTeacher();
+}
+
+function sfGoTo(step) {
+  if (step < 1 || step > 4) return;
+  // moving forward checks every step on the way
+  for (let s = sfStep; s < step; s++) if (!sfValidateStep(s)) return;
+  sfStep = step;
+  const modal = document.getElementById('sf-modal');
+  modal.querySelectorAll('.sf-step').forEach(el => el.classList.toggle('active', Number(el.dataset.step) === step));
+  modal.querySelectorAll('.sf-steps li').forEach(li => {
+    const n = Number(li.dataset.step);
+    li.classList.toggle('active', n === step);
+    li.classList.toggle('done', n < step);
+  });
+  document.getElementById('sf-back').style.visibility = step === 1 ? 'hidden' : '';
+  document.getElementById('sf-next').style.display = step === 4 ? 'none' : '';
+  document.getElementById('sf-save').style.display = step === 4 || state.editingStaffId ? '' : 'none';
+  modal.querySelector('.sf-body').scrollTop = 0;
+  modal.querySelector(`.sf-step[data-step="${step}"] input:not([type=checkbox]):not([type=file]), .sf-step[data-step="${step}"] select`)?.focus({ preventScroll: true });
+}
+
+function sfNext() {
+  sfGoTo(sfStep + 1);
+}
+
+function sfInvalid(el, message) {
+  el.classList.add('sf-invalid');
+  el.addEventListener('input', () => el.classList.remove('sf-invalid'), { once: true });
+  el.addEventListener('change', () => el.classList.remove('sf-invalid'), { once: true });
+  el.focus();
+  showToast(message);
+  return false;
+}
+
+function sfValidateStep(step) {
+  const section = document.querySelector(`#sf-modal .sf-step[data-step="${step}"]`);
+  section.querySelectorAll('.sf-invalid').forEach(el => el.classList.remove('sf-invalid'));
+  for (const el of section.querySelectorAll('[data-required]')) {
+    if (!el.value.trim()) return sfInvalid(el, `${el.dataset.required} is required`);
+  }
+  for (const el of section.querySelectorAll('input[type=email]')) {
+    if (el.value.trim() && !el.checkValidity()) return sfInvalid(el, 'Enter a valid email address');
+  }
+  if (step === 1) {
+    const password = document.getElementById('sf-password');
+    const auto = document.getElementById('sf-auto-password').checked;
+    const editing = (state.setup.staff || []).find(s => s.id === state.editingStaffId);
+    const needsPassword = sfSignsIn(sfType) && !auto && (!editing || editing.canSignIn === false);
+    if (needsPassword && !password.value.trim()) return sfInvalid(password, 'Enter a password or tick Auto Generate Password');
+    if (sfType === 'teacher' && !state.editingStaffId && document.getElementById('sf-teacher-type').value === 'class_teacher' && !document.getElementById('sf-class').value) {
+      return sfInvalid(document.getElementById('sf-class'), 'Choose a class for this Class Teacher');
+    }
+  }
+  return true;
+}
+
+function sfResetFields() {
+  document.querySelectorAll('#sf-modal [data-field]').forEach(el => { el.value = ''; });
+  document.querySelectorAll('#sf-modal .sf-invalid').forEach(el => el.classList.remove('sf-invalid'));
+  document.getElementById('sf-password').value = '';
+  document.getElementById('sf-auto-password').checked = false;
+  document.getElementById('sf-teacher-type').value = 'class_teacher';
+  document.getElementById('sf-teacher-type').disabled = false;
+  document.getElementById('sf-employment').value = 'Active';
+  sfPhotoDataUrl = '';
+  sfSetPhoto('');
+}
+
+// type: a staff type key; staff: an existing staff member to edit
+function openStaffForm(type, staff = null) {
+  document.getElementById('sf-add-menu')?.setAttribute('hidden', '');
+  const modal = document.getElementById('sf-modal');
+  if (!modal) return;
+  state.editingStaffId = staff?.id || null;
+  sfType = type || staff?.staffType || 'teacher';
+  sfResetFields();
+  sfFillDesignations(staff?.designation || '');
+  sfFillClasses('');
+  if (staff) {
+    // older records only have a full name: split it into the name boxes
+    const parts = String(staff.name || '').split(/\s+/).filter(Boolean);
+    const structured = !!staff.surname || (!!staff.firstName && [staff.firstName, staff.otherNames].filter(Boolean).join(' ') === staff.name);
+    const values = {
+      ...staff,
+      firstName: structured ? staff.firstName : parts[0] || '',
+      surname: structured ? staff.surname || '' : (parts.length > 1 ? parts[parts.length - 1] : ''),
+      otherNames: structured ? staff.otherNames || '' : parts.slice(1, -1).join(' '),
+    };
+    modal.querySelectorAll('[data-field]').forEach(el => {
+      const value = values[el.dataset.field];
+      if (el.dataset.field !== 'designation' && value != null) el.value = value;
     });
-    state.setup = data.setup;
-    populateStudents();
-    populateAdminControls();
-    renderPublications();
-    document.getElementById('asset-student').value = studentId;
-    syncStudentAssetFields();
-    document.getElementById('asset-student-photo').value = '';
-    showToast('Student details updated');
-  } catch (err) {
-    showToast(err.message);
+    if (staff.teacherType) document.getElementById('sf-teacher-type').value = staff.teacherType;
+    if (staff.photoPath) sfSetPhoto(`/${staff.photoPath}`);
   }
+  document.getElementById('sf-title').textContent = staff
+    ? `Edit ${sfTypeLabel(sfType)} — ${staff.name || staff.id}`
+    : `Add ${sfTypeLabel(sfType)}`;
+  document.getElementById('sf-save').textContent = staff ? 'Save Changes' : 'Register Staff';
+  // editing lets you jump straight to any step
+  modal.querySelectorAll('.sf-steps button').forEach(btn => { btn.disabled = !staff; });
+  sfSyncType();
+  modal.style.display = 'flex';
+  sfStep = 1;
+  sfGoTo(1);
 }
 
-function updateStudentFormChrome(editing, student = null) {
-  const pageTitle = document.getElementById('stu-form-page-title');
-  const pageSub = document.getElementById('stu-form-page-sub');
-  const deleteBtn = document.getElementById('student-delete-btn');
-  const cancel = document.getElementById('student-cancel-label');
-  const title = document.getElementById('student-form-title');
-  const save = document.getElementById('student-save-label');
-
-  if (pageTitle) pageTitle.textContent = editing && student ? `Edit Student - ${student.name}` : 'Add Student';
-  if (pageSub) {
-    pageSub.textContent = editing && student
-      ? `Update ${student.name}'s record, reset password, or remove the student.`
-      : 'First name, surname, class, and class arm are required — everything else is optional.';
-  }
-  if (deleteBtn) deleteBtn.style.display = editing ? 'inline-flex' : 'none';
-  if (cancel) cancel.textContent = editing ? 'Discard Changes' : 'Clear';
-  if (title) title.textContent = editing && student ? `Edit Student - ${student.name}` : 'Add Student';
-  if (save) save.textContent = editing ? 'Save Student Changes' : 'Add Student';
-}
-
-function clearStudentForm() {
-  state.editingStudentId = null;
-  ['new-student-id', 'new-student-firstname', 'new-student-surname', 'new-student-othernames', 'new-student-initials', 'new-student-password', 'new-student-avg', 'new-student-att', 'new-student-parent-email'].forEach(id => {
-    const el = document.getElementById(id);
-    if (el) el.value = '';
-  });
-  const id = document.getElementById('new-student-id');
-  const cls = document.getElementById('new-student-class');
-  const gender = document.getElementById('new-student-gender');
-  if (id) id.disabled = false;
-  const password = document.getElementById('new-student-password');
-  if (password) {
-    password.value = DEFAULT_STUDENT_PASSWORD;
-    password.placeholder = `Auto password: ${DEFAULT_STUDENT_PASSWORD}`;
-    password.readOnly = true;
-  }
-  if (cls) cls.value = '';
-  if (gender) gender.value = 'F';
-  const photo = document.getElementById('new-student-photo');
-  if (photo) photo.value = '';
-  stuLoadArms();
-  updateStudentFormChrome(false);
-}
-
-function stuLoadArms() {
-  const classCode = document.getElementById('new-student-class')?.value || '';
-  const armSel = document.getElementById('new-student-arm');
-  const hasArms = (state.setup?.classArms || []).some(a => a.classCode === classCode);
-  if (armSel) {
-    armSel.innerHTML = hasArms ? attArmOptions(classCode, '— Select Arm —') : '<option value="">— This class has no arms —</option>';
-    armSel.disabled = !hasArms;
-  }
-  const label = document.getElementById('new-student-arm-label');
-  if (label) label.textContent = hasArms ? 'Class Arm *' : 'Class Arm';
-}
-
-function clearStaffForm() {
+function closeStaffForm() {
+  const modal = document.getElementById('sf-modal');
+  if (modal) modal.style.display = 'none';
   state.editingStaffId = null;
-  ['new-staff-id', 'new-staff-name', 'new-staff-initials', 'new-staff-password'].forEach(id => {
-    const el = document.getElementById(id);
-    if (el) el.value = '';
-  });
-  const id = document.getElementById('new-staff-id');
-  const role = document.getElementById('new-staff-role');
-  const type = document.getElementById('new-staff-teacher-type');
-  const title = document.getElementById('staff-form-title');
-  const save = document.getElementById('staff-save-label');
-  if (id) id.disabled = false;
-  const password = document.getElementById('new-staff-password');
-  if (password) password.placeholder = 'Temporary password';
-  if (role) role.value = 'teacher';
-  if (type) {
-    type.value = 'class_teacher';
-    type.disabled = false;
-  }
-  if (title) title.textContent = 'Add Staff';
-  if (save) save.textContent = 'Add Staff';
 }
 
-function syncStaffRoleFields() {
-  const role = document.getElementById('new-staff-role')?.value;
-  const type = document.getElementById('new-staff-teacher-type');
-  if (!type) return;
-  type.disabled = role !== 'teacher';
-  if (role !== 'teacher') type.value = '';
-  else if (!type.value) type.value = 'class_teacher';
+document.addEventListener('keydown', event => {
+  if (event.key !== 'Escape' || document.querySelector('.ui-dialog-overlay')) return;
+  const modal = document.getElementById('sf-modal');
+  if (modal && modal.style.display !== 'none') closeStaffForm();
+});
+
+function editStaff(id) {
+  const staff = (state.setup.staff || []).find(item => item.id === id);
+  if (!staff) return showToast('Staff member not found');
+  closeStaffProfile();
+  openStaffForm(staff.staffType, staff);
 }
 
-// Best-effort split of a stored full name into first/other/surname for the
-// edit form's separate fields — we only ever store the combined `name`, so
-// this is a starting point the admin can correct, not a source of truth.
-function splitNameParts(name) {
-  const parts = String(name || '').trim().split(/\s+/).filter(Boolean);
-  if (parts.length === 0) return { firstName: '', otherNames: '', surname: '' };
-  if (parts.length === 1) return { firstName: parts[0], otherNames: '', surname: '' };
-  return { firstName: parts[0], otherNames: parts.slice(1, -1).join(' '), surname: parts[parts.length - 1] };
-}
-
-function editStudent(id) {
-  const student = state.setup.students.find(item => item.id === id);
-  if (!student) return showToast('Student not found');
-  state.editingStudentId = student.id;
-  switchTab('addStudent', document.querySelector('[data-tab="addStudent"]'), 'Edit Student', `Edit ${student.name}`);
-  const { firstName, otherNames, surname } = splitNameParts(student.name);
-  document.getElementById('new-student-id').value = student.id;
-  document.getElementById('new-student-id').disabled = true;
-  document.getElementById('new-student-firstname').value = firstName;
-  document.getElementById('new-student-surname').value = surname;
-  document.getElementById('new-student-othernames').value = otherNames;
-  document.getElementById('new-student-initials').value = student.initials || '';
-  const password = document.getElementById('new-student-password');
-  password.value = '';
-  password.placeholder = 'Leave blank to keep current password';
-  password.readOnly = false;
-  document.getElementById('new-student-gender').value = student.gender || 'F';
-  document.getElementById('new-student-class').value = student.classCode || '';
-  stuLoadArms();
-  document.getElementById('new-student-arm').value = student.classArmId || '';
-  document.getElementById('new-student-parent-email').value = student.parentEmail || '';
-  document.getElementById('new-student-avg').value = student.avg ?? '';
-  document.getElementById('new-student-att').value = student.att ?? '';
-  document.getElementById('new-student-photo').value = '';
-  updateStudentFormChrome(true, student);
-  document.getElementById('new-student-firstname').focus();
-}
-
-async function saveStudent() {
-  let photoDataUrl = '';
+async function sfAddDesignation() {
+  const name = (await uiPrompt('New designation', { placeholder: 'e.g. Bursar', confirmLabel: 'Add' }) || '').trim();
+  if (!name) return;
   try {
-    photoDataUrl = await fileToDataUrl('new-student-photo');
+    const data = await apiFetch('/api/admin/staff-designations', { method: 'POST', body: JSON.stringify({ name }) });
+    state.setup.staffDesignations = data.designations;
+    sfFillDesignations(data.name);
+    showToast('Designation added');
   } catch (err) {
     showToast(err.message);
-    return;
   }
-  const firstName = document.getElementById('new-student-firstname').value.trim();
-  const surname = document.getElementById('new-student-surname').value.trim();
-  const otherNames = document.getElementById('new-student-othernames').value.trim();
-  const classCode = document.getElementById('new-student-class').value;
-  const classArmId = document.getElementById('new-student-arm').value || null;
-  if (!firstName || !surname) {
-    showToast('First name and surname are required');
-    return;
+}
+
+async function saveStaffForm() {
+  for (let step = 1; step <= 4; step++) {
+    if (!sfValidateStep(step)) { if (sfStep !== step) sfGoTo(step); return; }
   }
-  if (!classCode) {
-    showToast('Class is required');
-    return;
-  }
-  const classHasArms = (state.setup.classArms || []).some(a => a.classCode === classCode);
-  if (!classArmId && classHasArms) {
-    showToast('Class arm is required');
-    return;
-  }
-  const name = [firstName, otherNames, surname].filter(Boolean).join(' ');
-  const payload = {
-    id: document.getElementById('new-student-id').value,
-    name,
-    firstName,
-    initials: document.getElementById('new-student-initials').value,
-    password: state.editingStudentId ? document.getElementById('new-student-password').value : DEFAULT_STUDENT_PASSWORD,
-    gender: document.getElementById('new-student-gender').value,
-    classCode,
-    classArmId,
-    parentEmail: document.getElementById('new-student-parent-email').value,
-    avg: document.getElementById('new-student-avg').value,
-    att: document.getElementById('new-student-att').value,
-    photoDataUrl,
-  };
+  const payload = { staffType: sfType };
+  document.querySelectorAll('#sf-modal [data-field]').forEach(el => { payload[el.dataset.field] = el.value.trim(); });
+  payload.password = document.getElementById('sf-password').value.trim();
+  payload.autoPassword = document.getElementById('sf-auto-password').checked;
+  payload.teacherType = document.getElementById('sf-teacher-type').value;
+  payload.classCode = document.getElementById('sf-class').value;
+  if (sfPhotoDataUrl) payload.photoDataUrl = sfPhotoDataUrl;
+  const editingId = state.editingStaffId;
+  const save = document.getElementById('sf-save');
+  save.disabled = true;
   try {
-    const url = state.editingStudentId
-      ? `/api/admin/students/${encodeURIComponent(state.editingStudentId)}`
-      : '/api/admin/students';
-    const data = await apiFetch(url, {
-      method: state.editingStudentId ? 'PUT' : 'POST',
+    const data = await apiFetch(editingId ? `/api/admin/staff/${encodeURIComponent(editingId)}` : '/api/admin/staff', {
+      method: editingId ? 'PUT' : 'POST',
       body: JSON.stringify(payload),
     });
     state.setup = data.setup;
-    populateDashboard();
-    populateStudents();
-    populateParents();
+    populateStaff();
     populateAdminControls();
-    renderPublications();
-    const action = state.editingStudentId ? 'updated' : 'added';
-    clearStudentForm();
-    switchTab('students', document.querySelector('[data-tab="students"]'), 'Students', 'Student Records');
-    showToast(`Student ${action}`);
+    renderAssignments();
+    closeStaffForm();
+    if (editingId && typeof sfpRefresh === 'function') sfpRefresh(data.id);
+    showToast(editingId ? 'Staff details updated' : `${sfTypeLabel(sfType)} added`);
+    // a generated password is shown once, so the admin can pass it on
+    if (data.generatedPassword) {
+      await uiNotice('Sign-in details', `Staff ID: ${data.id}\nPassword: ${data.generatedPassword}\n\nGive these to the staff member. The password is not shown again.`);
+    } else if (!editingId && sfSignsIn(sfType)) {
+      showToast(`Staff ID: ${data.id}`, 'success');
+    }
   } catch (err) {
     showToast(err.message);
+  } finally {
+    save.disabled = false;
   }
 }
 
@@ -2489,10 +2301,8 @@ async function deleteStudent(id) {
     populateStudents();
     populateParents();
     populateAdminControls();
-    renderResultBatches();
     renderPublications();
     if (state.editingStudentId === id) {
-      clearStudentForm();
       switchTab('students', document.querySelector('[data-tab="students"]'), 'Students', 'Student Records');
     }
     closeStudentDeleteModal();
@@ -2502,170 +2312,23 @@ async function deleteStudent(id) {
   }
 }
 
-async function addStudent() {
-  return saveStudent();
-}
-
-// ── IMPORT STUDENT RECORDS (.xlsx) ──
-
-function impInit() {
-  const fileInput = document.getElementById('imp-file');
-  if (fileInput) fileInput.value = '';
-  const status = document.getElementById('imp-status');
-  if (status) status.textContent = '';
-  document.getElementById('imp-review-card').style.display = 'none';
-  const resultCard = document.getElementById('imp-result-card');
-  resultCard.style.display = 'none';
-  resultCard.innerHTML = '';
-  state.importPreview = null;
-  state.importClasses = null;
-}
-
-async function impPreview() {
-  const fileInput = document.getElementById('imp-file');
-  if (!fileInput?.files?.[0]) return showToast('Choose a .xlsx file first');
-  const status = document.getElementById('imp-status');
-  status.textContent = 'Reading file…';
-  try {
-    const fileDataUrl = await fileToDataUrl('imp-file');
-    const data = await apiFetch('/api/admin/students/import/preview', {
-      method: 'POST',
-      body: JSON.stringify({ fileDataUrl }),
-    });
-    state.importClasses = data.classes || [];
-    state.importPreview = (data.preview || []).map(row => ({ ...row, included: row.ready }));
-    renderImportPreview();
-    const ready = state.importPreview.filter(r => r.ready).length;
-    status.textContent = `${data.totalRows} row${data.totalRows === 1 ? '' : 's'} found — ${ready} ready, ${data.totalRows - ready} need review before they can be imported.`;
-  } catch (err) {
-    status.textContent = '';
-    showToast(err.message);
-  }
-}
-
-function impClassOptions(selectedCode) {
-  return '<option value="">— Select —</option>' + (state.importClasses || []).map(c =>
-    `<option value="${escapeHtml(c.code)}" ${c.code === selectedCode ? 'selected' : ''}>${escapeHtml(c.label)}</option>`
-  ).join('');
-}
-
-function renderImportPreview() {
-  const rows = state.importPreview || [];
-  const card = document.getElementById('imp-review-card');
-  card.style.display = rows.length ? '' : 'none';
-  document.getElementById('imp-tbody').innerHTML = rows.map((r, i) => {
-    const name = [r.firstName, r.otherNames, r.surname].filter(Boolean).join(' ') || '(no name)';
-    return `<tr style="${r.ready ? '' : 'background:var(--red-bg);'}">
-      <td><input type="checkbox" ${r.included ? 'checked' : ''} ${r.ready ? '' : 'disabled'} onchange="impToggleRow(${i}, this.checked)"></td>
-      <td style="color:var(--text-3);font-family:'DM Mono',monospace;font-size:11px;">${r.rowNumber}</td>
-      <td>${escapeHtml(name)}</td>
-      <td><select class="ctrl-select" style="min-width:70px;" onchange="impUpdateRow(${i},'gender',this.value)">
-        <option value="" ${!r.gender ? 'selected' : ''}>—</option>
-        <option value="F" ${r.gender === 'F' ? 'selected' : ''}>Female</option>
-        <option value="M" ${r.gender === 'M' ? 'selected' : ''}>Male</option>
-      </select></td>
-      <td><select class="ctrl-select" style="min-width:140px;${r.classCode ? '' : 'border-color:var(--red);'}" onchange="impUpdateRow(${i},'classCode',this.value)">${impClassOptions(r.classCode)}</select></td>
-      <td>
-        <input class="field-input" style="min-width:110px;${r.armName ? '' : 'border-color:var(--red);'}" value="${escapeHtml(r.armName)}" onchange="impUpdateRow(${i},'armName',this.value)" placeholder="Arm name">
-        ${r.armWillCreate ? '<div style="font-size:10px;color:var(--amber);">will create this arm</div>' : ''}
-      </td>
-      <td style="font-size:11px;color:var(--text-3);">${escapeHtml(r.parentEmail || '-')}</td>
-      <td>${r.ready ? '<span class="chip-green">Ready</span>' : '<span class="chip-amber">Needs Review</span>'}</td>
-    </tr>`;
-  }).join('');
-}
-
-function impToggleRow(i, checked) {
-  const row = state.importPreview?.[i];
-  if (!row) return;
-  row.included = checked;
-}
-
-function impUpdateRow(i, field, value) {
-  const row = state.importPreview?.[i];
-  if (!row) return;
-  row[field] = value;
-  if (field === 'classCode') {
-    const armExists = (state.importClasses || []).find(c => c.code === value)?.arms?.some(a => a.toLowerCase() === (row.armName || '').toLowerCase());
-    row.armWillCreate = !!(value && row.armName && !armExists);
-  }
-  if (field === 'armName') {
-    const armExists = (state.importClasses || []).find(c => c.code === row.classCode)?.arms?.some(a => a.toLowerCase() === value.toLowerCase());
-    row.armWillCreate = !!(row.classCode && value && !armExists);
-  }
-  row.ready = !!(row.firstName && row.surname && row.classCode && row.armName);
-  row.included = row.ready;
-  renderImportPreview();
-}
-
-async function impCommit() {
-  const rows = (state.importPreview || []).filter(r => r.included && r.ready);
-  if (!rows.length) return showToast('No ready, checked rows to import');
-  const btn = document.getElementById('imp-commit-btn');
-  btn.disabled = true;
-  btn.textContent = 'Importing…';
-  try {
-    const data = await apiFetch('/api/admin/students/import/commit', {
-      method: 'POST',
-      body: JSON.stringify({
-        rows: rows.map(r => ({
-          rowNumber: r.rowNumber, firstName: r.firstName, surname: r.surname, otherNames: r.otherNames,
-          gender: r.gender, parentEmail: r.parentEmail, classCode: r.classCode, armName: r.armName,
-        })),
-      }),
-    });
-    state.setup = data.setup;
-    populateDashboard();
-    populateStudents();
-    populateParents();
-    populateAdminControls();
-    renderPublications();
-
-    const resultCard = document.getElementById('imp-result-card');
-    resultCard.style.display = '';
-    resultCard.innerHTML = `<div class="card">
-      <div class="card-head"><span class="card-title">Import Complete</span></div>
-      <div class="card-body">
-        <p style="color:var(--green);font-weight:700;">${data.created.length} student${data.created.length === 1 ? '' : 's'} created.</p>
-        ${data.failed.length ? `<p style="color:var(--red);margin-top:10px;">${data.failed.length} row${data.failed.length === 1 ? '' : 's'} failed:</p><ul style="font-size:12px;color:var(--text-3);">${data.failed.map(f => `<li>Row ${f.rowNumber}: ${escapeHtml(f.error)}</li>`).join('')}</ul>` : ''}
-        <button class="post-btn" onclick="switchTab('students', document.querySelector('[data-tab=&quot;students&quot;]'), 'Students', 'Student Records')" style="margin-top:12px;">Go to Student Directory</button>
-      </div>
-    </div>`;
-
-    const importedRowNumbers = new Set(rows.map(r => r.rowNumber));
-    state.importPreview = (state.importPreview || []).filter(r => !importedRowNumbers.has(r.rowNumber));
-    renderImportPreview();
-    showToast(`${data.created.length} student(s) imported`);
-  } catch (err) {
-    showToast(err.message);
-  } finally {
-    btn.disabled = false;
-    btn.textContent = 'Import Selected Students';
-  }
-}
-
-function editStaff(id) {
-  const staff = state.setup.staff.find(item => item.id === id);
-  if (!staff) return showToast('Staff account not found');
-  state.editingStaffId = staff.id;
-  document.getElementById('new-staff-id').value = staff.id;
-  document.getElementById('new-staff-id').disabled = true;
-  document.getElementById('new-staff-name').value = staff.name || '';
-  document.getElementById('new-staff-initials').value = staff.initials || '';
-  document.getElementById('new-staff-password').value = '';
-  document.getElementById('new-staff-password').placeholder = 'Leave blank to keep current password';
-  document.getElementById('new-staff-role').value = staff.role || 'teacher';
-  document.getElementById('new-staff-teacher-type').value = staff.teacherType || (staff.role === 'teacher' ? 'class_teacher' : '');
-  syncStaffRoleFields();
-  const title = document.getElementById('staff-form-title');
-  const save = document.getElementById('staff-save-label');
-  if (title) title.textContent = `Edit Staff - ${staff.name}`;
-  if (save) save.textContent = 'Save Staff Changes';
-  document.getElementById('staff-form-card')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-  document.getElementById('new-staff-name').focus();
-}
-
 let staffProfileId = '';
+
+// Admin levels (the server enforces these; the page only hides what you can't do)
+function staffLevelLabel(staff) {
+  return staff.adminLevel === 'owner' ? 'Main Super Admin' : staff.adminLevel === 'super' ? 'Super Admin' : 'Administrator';
+}
+// Accountants / bursary officers sign in to the admin portal but are staff, not admins
+function isAdminAccount(staff) {
+  return !!staff && staff.role === 'admin' && staff.staffType !== 'accountant';
+}
+function canManageAccount(staff) {
+  if (!isAdminAccount(staff)) return true;
+  const mine = state.user?.adminLevel;
+  if (staff.adminLevel === 'owner') return false;
+  if (staff.adminLevel === 'super') return mine === 'owner';
+  return mine === 'owner' || mine === 'super';
+}
 
 function openStaffProfile(id) {
   const staff = (state.setup.staff || []).find(item => item.id === id);
@@ -2674,9 +2337,74 @@ function openStaffProfile(id) {
   const modal = document.getElementById('staff-profile-modal');
   if (!modal) return;
   document.getElementById('staff-profile-name').textContent = staff.name || staff.id;
-  document.getElementById('staff-profile-role').textContent = staff.roleLabel || (staff.role === 'admin' ? 'Administrator' : 'Staff');
+  const photo = document.getElementById('staff-profile-photo');
+  if (photo) photo.innerHTML = typeof slAvatar === 'function' ? slAvatar(staff) : '';
+  document.getElementById('staff-profile-role').textContent = staff.roleLabel || (isAdminAccount(staff) ? 'Administrator' : 'Staff');
+  const self = staff.id === state.user?.id;
+  const deleteTeacherButton = document.getElementById('staff-delete-teacher');
+  if (deleteTeacherButton) {
+    deleteTeacherButton.style.display = !self && canManageAccount(staff) ? '' : 'none';
+    deleteTeacherButton.textContent = staff.role === 'teacher' ? 'Delete Teacher' : isAdminAccount(staff) ? 'Delete Admin' : 'Delete Staff';
+  }
+  const editButton = document.getElementById('staff-edit-details');
+  if (editButton) editButton.style.display = self || canManageAccount(staff) ? '' : 'none';
+  const resetButton = document.getElementById('staff-reset-password');
+  if (resetButton) resetButton.style.display = !self && staff.role !== 'staff' && canManageAccount(staff) ? '' : 'none';
+  const superButton = document.getElementById('staff-super-toggle');
+  if (superButton) {
+    superButton.style.display = state.user?.adminLevel === 'owner' && isAdminAccount(staff) && staff.adminLevel !== 'owner' ? '' : 'none';
+    superButton.textContent = staff.adminLevel === 'super' ? 'Remove Super Admin' : 'Make Super Admin';
+  }
+  if (isAdminAccount(staff)) document.getElementById('staff-profile-role').textContent = staffLevelLabel(staff);
   modal.style.display = 'flex';
   renderStaffProfileTab('profile');
+}
+
+async function deleteTeacherAccount(id) {
+  const staff = (state.setup.staff || []).find(item => item.id === id);
+  if (!staff) return showToast('Staff account not found');
+  if (!canManageAccount(staff)) return showToast('Only a higher admin can delete this account');
+  const what = staff.role === 'teacher' ? 'teacher account' : isAdminAccount(staff) ? 'administrator account' : 'staff account';
+  if (!await uiConfirm(`Delete ${what} “${staff.name}” (${staff.id})? This cannot be undone.`)) return;
+  try {
+    const data = await apiFetch(`/api/admin/staff/${encodeURIComponent(staff.id)}`, { method: 'DELETE' });
+    state.setup = data.setup;
+    closeStaffProfile();
+    populateStaff();
+    populateAdminControls();
+    populateClasses();
+    showToast(staff.role === 'teacher' ? 'Teacher account deleted' : isAdminAccount(staff) ? 'Administrator account deleted' : 'Staff record deleted');
+  } catch (err) { showToast(err.message); }
+}
+
+async function resetStaffPassword(id) {
+  const staff = (state.setup.staff || []).find(item => item.id === id);
+  if (!staff) return showToast('Staff account not found');
+  if (!await uiConfirm(`Reset the password for “${staff.name}” (${staff.id})? Their old password stops working and they are signed out. You will get a new password to give them, and they choose their own when they next sign in.`, { confirmLabel: 'Reset Password' })) return;
+  try {
+    const data = await apiFetch(`/api/admin/staff/${encodeURIComponent(staff.id)}/reset-password`, { method: 'POST' });
+    state.setup = data.setup;
+    populateStaff();
+    // shown once, so the admin can pass it on
+    await uiNotice('New password', `Staff ID: ${staff.id}\nPassword: ${data.password}\n\nGive these to ${staff.name}. The password is not shown again, and they will choose their own when they next sign in.`);
+  } catch (err) { showToast(err.message); }
+}
+
+async function toggleSuperAdmin(id) {
+  const staff = (state.setup.staff || []).find(item => item.id === id);
+  if (!staff) return;
+  const on = staff.adminLevel !== 'super';
+  const msg = on
+    ? `Make “${staff.name}” a super admin? They will be able to add, edit and remove ordinary administrators. Only you can remove super admins.`
+    : `Remove super admin from “${staff.name}”? They stay an ordinary administrator.`;
+  if (!await uiConfirm(msg, { confirmLabel: on ? 'Make Super Admin' : 'Remove Super Admin', danger: !on })) return;
+  try {
+    const data = await apiFetch(`/api/admin/staff/${encodeURIComponent(id)}/super-admin`, { method: 'PUT', body: JSON.stringify({ on }) });
+    state.setup = data.setup;
+    populateStaff();
+    if (!(typeof sfpShowing === 'function' && sfpShowing())) openStaffProfile(id);
+    showToast(on ? `${staff.name} is now a super admin` : `${staff.name} is no longer a super admin`, 'success');
+  } catch (err) { showToast(err.message); }
 }
 
 function closeStaffProfile() {
@@ -2703,26 +2431,95 @@ function renderStaffProfileTab(tab) {
     return;
   }
   const assignments = staffAssignments(staff);
+  const join = (...parts) => parts.filter(Boolean).join(', ');
   const rows = [
-    ['Name', staff.name || ''],
+    ['Name', [staff.title, staff.name].filter(Boolean).join(' ')],
     ['Staff ID / Number', staff.id || ''],
-    ['Account Status', staff.active === false ? 'Deactivated' : 'Active'],
-    ['Profile Type', staff.role === 'admin' ? 'Administrator' : 'Teacher'],
-    ['Designation', staff.roleLabel || (staff.role === 'admin' ? 'Administrator' : 'Staff')],
+    ['Staff Type', staff.staffTypeLabel || (staff.role === 'admin' ? 'Administrator' : 'Teacher')],
+    ['Portal Login', staff.canSignIn === false ? 'None (staff record only)' : staff.active === false ? 'Deactivated' : 'Active'],
+    ['Designation', staff.roleLabel || ''],
     ['Teacher Type', staff.teacherType === 'subject_teacher' ? 'Subject Teacher' : staff.teacherType === 'class_teacher' ? 'Class Teacher' : ''],
     ['Assignments', assignments],
-  ];
+    ['Gender', staff.gender], ['Phone', staff.phone], ['Email', staff.email],
+    ['Date of Birth', staff.dob], ['Religion', staff.religion],
+    ['Blood Group / Genotype', [staff.bloodGroup, staff.genotype].filter(Boolean).join(' / ')],
+    ['Origin', join(staff.town, staff.lga, staff.stateOfOrigin, staff.nationality)],
+    ['Residential Address', staff.address], ['Permanent Address', staff.permanentAddress],
+    ['Qualifications', staff.qualifications], ['Department', staff.department], ['Area of Work', staff.areaOfWork],
+    ['Date of Appointment', staff.dateOfAppointment], ['Date of Starting', staff.dateStarted],
+    ['Employment Status', staff.employmentStatus], ['Date of Leaving', staff.dateOfLeaving],
+    ['Reason for Leaving', staff.reasonForLeaving], ['Archived', staff.archived ? 'Yes' : ''],
+    ['Next of Kin', join(staff.nokName, staff.nokRelationship, staff.nokPhone, staff.nokEmail, staff.nokAddress)],
+    ['Emergency Contact', join(staff.emergencyName, staff.emergencyRelationship, staff.emergencyPhone, staff.emergencyEmail, staff.emergencyAddress)],
+  // the first rows always show; optional details only when filled in
+  ].filter(([, value], i) => i < 4 || value);
   body.innerHTML = `<div class="staff-profile-details">${rows.map(([label, value]) => `<div class="staff-profile-detail"><span>${escapeHtml(label)}</span><strong>${escapeHtml(value || 'Not set')}</strong></div>`).join('')}</div>`;
 }
 
-function renderStaffProfileSubjects(staff) {
-  const body = document.getElementById('staff-profile-body');
+// Whether the class teacher handles a subject in a class: the admin's ticks in the
+// Class Teacher Subjects table (Class Teacher Assignments page)
+function classTeacherHandles(classCode, subjectId) {
+  const row = (state.setup?.classTeacherSubjects || []).find(item => item.classCode === classCode);
+  return !!row && row.subjectIds.includes(Number(subjectId));
+}
+
+// The classes offering a subject, in class order
+function subjectOfferedClasses(subjectId) {
+  const codes = new Set((state.setup.classSubjects || []).filter(row => Number(row.subjectId) === Number(subjectId)).map(row => row.classCode));
+  return (state.setup.classes || []).filter(c => codes.has(c.code) && !c.archived).map(c => ({ code: c.code, label: c.label }));
+}
+
+// Subjects that can go to a subject teacher: offered in at least one class where the
+// class teacher doesn't handle them
+function subjectTeacherSubjects() {
+  return (state.setup.subjects || []).filter(subject => subjectOfferedClasses(subject.id).some(c => !classTeacherHandles(c.code, subject.id)));
+}
+
+// Tick boxes for the classes to give a subject teacher: an "All classes" box, then one per
+// class offering the subject, none ticked; classes where the class teacher handles it can't be picked
+function renderSubjectClassChoices(selectId, boxId) {
+  const box = document.getElementById(boxId);
+  if (!box) return;
+  const subjectId = Number(document.getElementById(selectId)?.value || 0);
+  if (!subjectId) { box.innerHTML = '<label class="field-label">Classes</label><div class="en-hint">Choose a subject first, then tick the classes.</div>'; return; }
+  const classes = subjectOfferedClasses(subjectId);
+  if (!classes.length) { box.innerHTML = '<label class="field-label">Classes</label><div class="en-hint">No class offers this subject yet.</div>'; return; }
+  box.innerHTML = `<label class="field-label">Classes</label>
+    <label class="en-check" style="font-weight:600;"><input type="checkbox" class="subject-class-all" onchange="tickAllSubjectClasses(${jsArg(boxId)}, this.checked)"> All classes</label>
+    <div class="subject-class-choices">${classes.map(c => {
+    const ct = classTeacherHandles(c.code, subjectId);
+    return `<label class="en-check"${ct ? ' title="The class teacher handles this subject in this class"' : ''}><input type="checkbox" class="subject-class-one" value="${escapeHtml(c.code)}" onchange="syncAllSubjectClasses(${jsArg(boxId)})" ${ct ? 'disabled' : ''}> ${escapeHtml(c.label)}${ct ? ' <span class="en-hint">(class teacher)</span>' : ''}</label>`;
+  }).join('')}</div>`;
+}
+function tickAllSubjectClasses(boxId, checked) {
+  document.querySelectorAll(`#${boxId} .subject-class-one:not(:disabled)`).forEach(input => { input.checked = checked; });
+}
+// "All classes" stays ticked only while every class that can be picked is ticked
+function syncAllSubjectClasses(boxId) {
+  const ones = [...document.querySelectorAll(`#${boxId} .subject-class-one:not(:disabled)`)];
+  const all = document.querySelector(`#${boxId} .subject-class-all`);
+  if (all) all.checked = ones.length > 0 && ones.every(input => input.checked);
+}
+const chosenSubjectClasses = boxId => [...document.querySelectorAll(`#${boxId} .subject-class-one:checked`)].map(input => input.value);
+
+// into the staff profile pop-up, or the Staff Profile page's Classes & Subjects
+function renderStaffProfileSubjects(staff, body = document.getElementById('staff-profile-body')) {
   if (!body) return;
-  const assignments = (state.setup.assignments || []).filter(item => item.teacherId === staff.id);
+  if (staff.teacherType === 'class_teacher') {
+    const mine = (state.setup.assignments || []).filter(item => item.teacherId === staff.id && item.teacherType === 'class_teacher');
+    body.innerHTML = `
+      <p style="margin:0 0 10px;color:var(--text-2);font-size:12px;">A Class Teacher handles the subjects ticked for their class. To change them, open <strong>Academics › Classes › Assigned Teachers</strong> and click <strong>Change subjects</strong> for the class.</p>
+      <table class="data-table staff-subjects-table">
+        <thead><tr><th>#</th><th>Subject</th><th>Class</th><th>Role</th></tr></thead>
+        <tbody>${mine.length ? mine.map((a, index) => `<tr><td>${index + 1}.</td><td>${escapeHtml(a.subjectName)}</td><td>${escapeHtml(a.classLabel || a.classCode)}</td><td>Class Teacher</td></tr>`).join('') : '<tr><td colspan="4" style="padding:18px;color:var(--text-3);">Not assigned to a class yet.</td></tr>'}</tbody>
+      </table>`;
+    return;
+  }
+  const assignments = (state.setup.assignments || []).filter(item => item.teacherId === staff.id && item.teacherType === 'subject_teacher' && !classTeacherHandles(item.classCode, item.subjectId));
   body.innerHTML = `
     <div class="staff-subjects-toolbar">
       <span>Teacher: <strong>${escapeHtml(staff.name)}</strong></span>
-      <button type="button" class="post-btn" onclick="openTeacherSubjectsManager('${escapeHtml(staff.id)}')">Assign / Manage Teacher's Subjects</button>
+      <button type="button" class="post-btn" onclick="openTeacherSubjectsManager(${jsArg(staff.id)})">Assign / Manage Teacher's Subjects</button>
     </div>
     <table class="data-table staff-subjects-table">
       <thead><tr><th>#</th><th>Subject</th><th>Class</th><th>Role</th></tr></thead>
@@ -2731,10 +2528,11 @@ function renderStaffProfileSubjects(staff) {
 }
 
 function openTeacherSubjectsManager(id) {
+  const staff = (state.setup.staff || []).find(item => item.id === id);
+  if (staff?.teacherType !== 'subject_teacher') return showToast('Only Subject Teachers can receive subject assignments');
   staffProfileId = id;
   const manager = document.getElementById('teacher-subjects-modal');
   if (!manager) return;
-  const staff = (state.setup.staff || []).find(item => item.id === id);
   document.getElementById('teacher-subjects-title').textContent = `Teacher Subjects | ${staff?.name || id}`;
   manager.style.display = 'flex';
   populateTeacherSubjectForm();
@@ -2745,133 +2543,62 @@ function closeTeacherSubjectsManager() {
   const manager = document.getElementById('teacher-subjects-modal');
   if (manager) manager.style.display = 'none';
   renderStaffProfileTab('subjects');
+  if (typeof sfpRefresh === 'function') sfpRefresh();
 }
 
 function renderTeacherSubjectsManager() {
   const tbody = document.getElementById('teacher-subjects-tbody');
   if (!tbody) return;
-  const assignments = (state.setup.assignments || []).filter(item => item.teacherId === staffProfileId);
+  const bySubject = new Map();
+  (state.setup.assignments || []).filter(item => item.teacherId === staffProfileId && item.teacherType === 'subject_teacher' && !classTeacherHandles(item.classCode, item.subjectId)).forEach(item => {
+    if (!bySubject.has(item.subjectId)) bySubject.set(item.subjectId, { ...item, classes: [] });
+    const group = bySubject.get(item.subjectId);
+    if (!group.classes.some(c => c.code === item.classCode)) group.classes.push({ code: item.classCode, label: item.classLabel || item.classCode });
+  });
+  const assignments = [...bySubject.values()];
+  // each class can be removed on its own, or the whole subject at once
   tbody.innerHTML = assignments.length ? assignments.map((assignment, index) => `
     <tr>
       <td>${index + 1}.</td>
       <td>${escapeHtml(assignment.subjectName)}</td>
-      <td>${escapeHtml(assignment.classLabel || assignment.classCode)}</td>
-      <td><select class="ctrl-select staff-assignment-role" onchange="changeStaffAssignmentRole(${assignment.id}, this.value)">
-        <option value="subject_teacher"${assignment.teacherType === 'subject_teacher' ? ' selected' : ''}>Subject Teacher</option>
-        <option value="class_teacher"${assignment.teacherType === 'class_teacher' ? ' selected' : ''}>Class Teacher</option>
-      </select></td>
-      <td><button type="button" class="ann-del" onclick="removeStaffAssignment(${assignment.id})">Remove</button></td>
-    </tr>`).join('') : '<tr><td colspan="5" style="padding:18px;color:var(--text-3);">No subjects assigned.</td></tr>';
+      <td><div class="subject-class-chips">${assignment.classes.map(c => `<span class="subject-class-chip">${escapeHtml(c.label)}<button type="button" title="Remove ${escapeHtml(c.label)} only" onclick="removeSubjectAssignment(${assignment.subjectId}, ${jsArg(c.code)})">&times;</button></span>`).join('')}</div></td>
+      <td><button type="button" class="ann-del" onclick="removeSubjectAssignment(${assignment.subjectId})">Remove Subject</button></td>
+    </tr>`).join('') : '<tr><td colspan="4" style="padding:18px;color:var(--text-3);">No subjects assigned.</td></tr>';
 }
 
 function populateTeacherSubjectForm() {
-  const classSelect = document.getElementById('staff-new-subject-class');
   const subjectSelect = document.getElementById('staff-new-subject-subject');
-  if (classSelect) classSelect.innerHTML = '<option value="">Select class...</option>' +
-    (state.setup.classes || []).map(item => `<option value="${escapeHtml(item.code)}">${escapeHtml(item.label)}</option>`).join('');
   if (subjectSelect) subjectSelect.innerHTML = '<option value="">Select subject...</option>' +
-    (state.setup.subjects || []).map(item => `<option value="${item.id}">${escapeHtml(item.name)}</option>`).join('');
+    subjectTeacherSubjects().map(subject => `<option value="${subject.id}">${escapeHtml(subject.name)}</option>`).join('');
+  renderSubjectClassChoices('staff-new-subject-subject', 'staff-new-subject-classes');
 }
 
-async function changeStaffAssignmentRole(id, teacherType) {
-  const assignment = (state.setup.assignments || []).find(item => Number(item.id) === Number(id));
-  if (!assignment) return;
+async function removeSubjectAssignment(subjectId, classCode = '') {
   try {
-    const data = await apiFetch('/api/admin/teacher-assignments', {
-      method: 'PUT',
-      body: JSON.stringify({ id: assignment.id, teacherId: assignment.teacherId, teacherType, classCode: assignment.classCode, subjectId: assignment.subjectId }),
-    });
+    const data = await apiFetch(`/api/admin/subject-teacher-assignments?teacherId=${encodeURIComponent(staffProfileId)}&subjectId=${encodeURIComponent(subjectId)}&classCode=${encodeURIComponent(classCode)}`, { method: 'DELETE' });
     state.setup = data.setup;
     renderTeacherSubjectsManager();
     populateStaff();
-    showToast('Teacher assignment role updated');
-  } catch (err) { showToast(err.message, 'warn'); }
-}
-
-async function removeStaffAssignment(id) {
-  try {
-    const data = await apiFetch(`/api/admin/teacher-assignments/${id}`, { method: 'DELETE' });
-    state.setup = data.setup;
-    renderTeacherSubjectsManager();
-    populateStaff();
-    showToast('Subject assignment removed');
-  } catch (err) { showToast(err.message, 'warn'); }
-}
-
-async function bulkManageStaffRoles() {
-  const teacherType = document.getElementById('staff-bulk-role')?.value;
-  const assignments = (state.setup.assignments || []).filter(item => item.teacherId === staffProfileId);
-  if (!teacherType || !assignments.length) return;
-  try {
-    for (const assignment of assignments) {
-      await apiFetch('/api/admin/teacher-assignments', {
-        method: 'PUT',
-        body: JSON.stringify({ id: assignment.id, teacherId: assignment.teacherId, teacherType, classCode: assignment.classCode, subjectId: assignment.subjectId }),
-      });
-    }
-    state.setup = await apiFetch('/api/admin/result-setup');
-    renderTeacherSubjectsManager();
-    populateStaff();
-    showToast('Assignment roles updated');
+    showToast(classCode ? 'Class removed from this subject' : 'Subject removed from every class');
   } catch (err) { showToast(err.message, 'warn'); }
 }
 
 async function assignStaffSubject() {
-  const classCode = document.getElementById('staff-new-subject-class')?.value;
   const subjectId = Number(document.getElementById('staff-new-subject-subject')?.value || 0);
-  const teacherType = document.getElementById('staff-new-subject-role')?.value;
-  if (!classCode || !subjectId || !teacherType) return showToast('Choose a subject, class, and role', 'warn');
+  if (!subjectId) return showToast('Choose a subject', 'warn');
+  const classCodes = chosenSubjectClasses('staff-new-subject-classes');
+  if (!classCodes.length) return showToast('Tick at least one class', 'warn');
   try {
-    const data = await apiFetch('/api/admin/teacher-assignments', {
+    const data = await apiFetch('/api/admin/subject-teacher-assignments', {
       method: 'POST',
-      body: JSON.stringify({ teacherId: staffProfileId, teacherType, classCode, subjectId }),
+      body: JSON.stringify({ teacherId: staffProfileId, subjectId, classCodes }),
     });
     state.setup = data.setup;
     renderTeacherSubjectsManager();
+    populateTeacherSubjectForm();
     populateStaff();
-    showToast('Subject assigned to teacher');
+    showToast(`Subject assigned for ${data.classesAssigned} class${data.classesAssigned === 1 ? '' : 'es'}`);
   } catch (err) { showToast(err.message, 'warn'); }
-}
-
-async function saveStaff() {
-  const payload = {
-    id: document.getElementById('new-staff-id').value,
-    name: document.getElementById('new-staff-name').value,
-    initials: document.getElementById('new-staff-initials').value,
-    password: document.getElementById('new-staff-password').value,
-    role: document.getElementById('new-staff-role').value,
-    teacherType: document.getElementById('new-staff-teacher-type').value,
-  };
-  if (!payload.id || !payload.name || !payload.role || (!state.editingStaffId && !payload.password)) {
-    showToast('Staff ID, name, role, and password are required');
-    return;
-  }
-  if (payload.role === 'teacher' && !payload.teacherType) {
-    showToast('Choose a teacher type');
-    return;
-  }
-  try {
-    const url = state.editingStaffId
-      ? `/api/admin/staff/${encodeURIComponent(state.editingStaffId)}`
-      : '/api/admin/staff';
-    const data = await apiFetch(url, {
-      method: state.editingStaffId ? 'PUT' : 'POST',
-      body: JSON.stringify(payload),
-    });
-    state.setup = data.setup;
-    populateStaff();
-    populateAdminControls();
-    renderAssignments();
-    const action = state.editingStaffId ? 'updated' : 'added';
-    clearStaffForm();
-    showToast(`Staff account ${action}`);
-  } catch (err) {
-    showToast(err.message);
-  }
-}
-
-async function addStaff() {
-  return saveStaff();
 }
 
 function renderAnnouncements() {
@@ -2914,19 +2641,31 @@ function deleteAnnouncement(id) {
 }
 
 const TAB_META = {
-  dashboard: { title: 'Dashboard', sub: 'School Overview' },
+  pupilPhotos: { title: 'Upload Pupil Photos', sub: 'Add photos for many pupils at once' },
+  profile: { title: 'My Profile', sub: 'Your account' },
+  dashboard: { title: 'Dashboard', get sub() { return new Date().toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }); } },
   admissions: { title: 'Admission', sub: 'Applications Summary' },
-  students: { title: 'Admission', sub: 'Student Directory' },
+  students: { title: 'View Students', sub: 'Students Information System' },
   staff: { title: 'People', sub: 'Teachers and Staff' },
-  parents: { title: 'Parents', sub: 'Parent and Guardian Records' },
+  parents: { title: 'Guardian / Parents', sub: 'Parent and Guardian Records' },
+  families: { title: 'Families', sub: 'Parents and their wards' },
+  termSetup: { title: 'New Term Setup', sub: 'Sessions, allocations and fees for a new term' },
   selfRegistration: { title: 'Self Registration', sub: 'Registration Requests' },
+  addStudent: { title: 'Enroll Students', sub: 'Enroll a Student' },
+  studentProfile: { title: 'Student Profile', sub: '' },
+  staffProfile: { title: 'Staff Profile', sub: '' },
+  security: { title: 'Security & Activity Log', sub: 'Sign-ins, activity, sessions and backups' },
   announcements: { title: 'Admin', sub: 'Post and Manage Notices' },
   resultChecker: { title: 'Result Checker', sub: 'Published Reports and Downloads' },
   cbtGradebook: { title: 'CBT Grade Book', sub: 'Computer-Based Test Scores' },
   dailyGradebook: { title: 'Daily Grade Book', sub: 'Daily Assessment Scores' },
   resultsGradebook: { title: 'Results Grade Book', sub: 'Result Score Entry' },
   cognitiveSkills: { title: 'Cognitive Skills Assessment', sub: 'Skills Assessment Records' },
-  publish: { title: 'Review And Publish Results', sub: 'Review, Vet, and Publish Student Reports' },
+  publish: { title: 'Review And Publish Results', sub: 'Review and Publish Student Reports' },
+  resultPrefs: { title: 'Result Sheet Preferences', sub: 'Result Settings' },
+  signatures: { title: 'Signatures', sub: 'Head of School and class teachers' },
+  studentResultChecker: { title: 'Student Result Checker', sub: 'Look Up a Student Result' },
+  classResultChecker: { title: 'Class Result Checker', sub: 'Bulk Students Result Checker' },
   emailQueue: { title: 'Results Email Delivery Queue', sub: 'Published Report Email Status' },
   settings: { title: 'Result Settings', sub: 'Staff, Students, and Result Assignments' },
   academics: { title: 'Academics', sub: 'Academic Activities' },
@@ -2938,11 +2677,12 @@ const TAB_META = {
   instructionSets: { title: 'Instruction Sets', sub: 'Reusable CBT Exam Instructions' },
   cbtSchedules: { title: 'CBT Schedules', sub: 'Computer-Based Test Schedules' },
   cbtScores: { title: 'CBT Scores', sub: 'Computer-Based Test Results' },
+  offlineCbt: { title: 'Offline CBT (LAN)', sub: 'Write CBT on the school network' },
   examPractice: { title: 'Exam Practice', sub: 'Self-Paced CBT Practice' },
   studentTags: { title: 'Student Tags', sub: 'Group and Filter Students by Tag' },
-  classAllocation: { title: 'Class Allocation / Transfer / Graduation', sub: 'Promote, Transfer, or Graduate Students' },
+  classAllocation: { title: 'Promote / Move Students', sub: 'Promote, transfer or graduate pupils' },
   enrollmentHistory: { title: 'Enrollment History', sub: 'Student Enrollment Timeline' },
-  studentsRegistry: { title: 'Students Registry', sub: 'Printable Student Roster' },
+  studentsRegistry: { title: 'Students Registry', sub: 'Historical Records of all Students' },
   communicationBook: { title: 'Communication Book', sub: 'Student and Parent Communication Log' },
   extracurricularGroups: { title: 'Extracurricular Groups', sub: 'Clubs, Teams, and Groups' },
   invoiceList: { title: 'Invoice List', sub: 'All Student Fee Invoices' },
@@ -2957,6 +2697,11 @@ const TAB_META = {
   expenses: { title: 'Expenses', sub: 'Recorded School Expenses' },
   income: { title: 'Income', sub: 'Recorded School Income' },
   incomeExpensesAnalytics: { title: 'Income & Expenses Analytics', sub: 'Income and Expense Trends' },
+  bankBalanceReport: { title: 'Bank Balance Report', sub: 'Balances of the School Bank and Cash Accounts' },
+  cashFlowStatement: { title: 'Cash Flow Statement', sub: 'Money In and Money Out' },
+  ieAccountLedger: { title: 'Account Ledger', sub: 'Transactions of a Bank or Cash Account' },
+  feeTemplates: { title: 'Fees Invoice Templates', sub: 'Publish / Manage Class Fees' },
+  inventoryReports: { title: 'Inventory Reports', sub: 'Stock, Requisition and POS Shift Reports' },
   monthlySalariesProcessing: { title: 'Monthly Salaries Processing', sub: 'Process Monthly Staff Salaries' },
   salaryPaymentSchedule: { title: 'Salary Payment Schedule', sub: 'Scheduled Salary Payment Dates' },
   payrollSettings: { title: 'Payroll Settings', sub: 'Payroll Configuration' },
@@ -2997,8 +2742,45 @@ function showAdminSection(section, trigger) {
   if (menu) menu.classList.add('active');
   // Clear any active sub-nav highlight — content only changes when sub-menu is clicked
   document.querySelectorAll('.sub-nav-item').forEach(item => item.classList.remove('active'));
-  const search = document.querySelector('.admin-quick-search input');
-  if (search) filterAdminSidebar(search.value);
+  // Coming back to a section starts fresh: every folding group closed…
+  if (menu) {
+    menu.querySelectorAll('.result-gradebook-children').forEach(group => { group.classList.remove('open'); group.style.display = 'none'; });
+    menu.querySelectorAll('.sub-chev').forEach(chev => chev.classList.remove('open'));
+    // …except the one holding the page that's open now, so you can see where you are.
+    const currentTab = document.querySelector('.tab-panel.active')?.id.replace(/^tab-/, '');
+    const currentItem = currentTab && menu.querySelector(`.sub-nav-item[data-tab="${currentTab}"]`);
+    if (currentItem) syncSidebarForTab(currentTab, currentItem);
+  }
+}
+
+// Slides a folding group open or closed by its real height, so it moves at an
+// even pace the whole way (see .result-gradebook-children in admin-portal.html)
+function slideGroup(el, open) {
+  if (el.classList.contains('open') === open) return;
+  clearTimeout(el._slideDone);
+  if (open) {
+    el.style.display = 'block';
+    // measure the open height without showing it, then grow from nothing to it
+    el.style.transition = 'none';
+    el.classList.add('open');
+    el.style.height = 'auto';
+    const target = el.offsetHeight;
+    el.classList.remove('open');
+    el.style.height = '0px';
+    void el.offsetHeight;
+    el.style.transition = '';
+    el.classList.add('open');
+    el.style.height = `${target}px`;
+    // afterwards it sizes itself again (e.g. if a menu item is hidden or shown)
+    el._slideDone = setTimeout(() => { if (el.classList.contains('open')) el.style.height = ''; }, 460);
+  } else {
+    // from its current height down to nothing
+    el.style.height = `${el.offsetHeight}px`;
+    void el.offsetHeight;
+    el.classList.remove('open');
+    el.style.height = '0px';
+    el._slideDone = setTimeout(() => { if (!el.classList.contains('open')) { el.style.display = 'none'; el.style.height = ''; } }, 460);
+  }
 }
 
 function toggleDropdown(childId, chevId, btn) {
@@ -3010,10 +2792,7 @@ function toggleDropdown(childId, chevId, btn) {
   const parent = btn.closest('.sub-menu');
   if (parent) {
     parent.querySelectorAll('.result-gradebook-children').forEach(el => {
-      if (el !== children) {
-        el.classList.remove('open');
-        el.style.display = '';
-      }
+      if (el !== children) slideGroup(el, false);
     });
     parent.querySelectorAll('.sub-chev').forEach(el => {
       if (el.id !== chevId) el.classList.remove('open');
@@ -3022,29 +2801,26 @@ function toggleDropdown(childId, chevId, btn) {
       if (el !== btn) el.classList.remove('active');
     });
   }
-  if (open) {
-    children.classList.remove('open');
-    if (chev) chev.classList.remove('open');
-  } else {
-    // must be display:block for max-height transition to work
-    children.style.display = 'block';
-    requestAnimationFrame(() => children.classList.add('open'));
-    if (chev) chev.classList.add('open');
-  }
+  slideGroup(children, !open);
+  if (chev) chev.classList.toggle('open', !open);
   btn.classList.toggle('active', !open);
 }
 
-function filterAdminSidebar(query) {
-  const q = String(query || '').trim().toLowerCase();
-  document.querySelectorAll('.sub-nav-item').forEach(item => {
-    item.style.display = !q || item.textContent.toLowerCase().includes(q) ? '' : 'none';
-  });
-}
-
 function syncSidebarForTab(tab, trigger) {
-  const direct = document.querySelector(`.sub-nav-item[data-tab="${tab}"]`);
-  const item = trigger?.classList?.contains('sub-nav-item') ? trigger : direct;
-  if (!item) return;
+  const direct = visibleNavItem(tab);
+  const item = trigger?.classList?.contains('sub-nav-item') && !trigger.closest('.menu-hidden') ? trigger : direct;
+  if (!item) {
+    // A page with no menu entry (My Profile): nothing in the menu is "here".
+    document.querySelectorAll('.sub-nav-item.active').forEach(nav => nav.classList.remove('active'));
+    return;
+  }
+  // Unfold the collapsible group holding the item (e.g. Finance → Fees Logs &
+  // Reports) so the highlighted page is actually visible after a refresh.
+  const group = item.closest('.result-gradebook-children');
+  if (group && !group.classList.contains('open')) {
+    const toggle = group.previousElementSibling;
+    if (toggle?.getAttribute('onclick')?.includes('toggleDropdown')) toggle.click();
+  }
   document.querySelectorAll('.sub-nav-item').forEach(nav => nav.classList.remove('active'));
   item.classList.add('active');
   const menu = item.closest('.sub-menu');
@@ -3057,18 +2833,62 @@ function syncSidebarForTab(tab, trigger) {
   });
 }
 
+
+// Keep the open page in the address (…#tabName) so a refresh reopens it with
+// its menu item highlighted — the user always sees where they are.
+function rememberTab(tab) {
+  // each page opened is a step the browser's Back button returns to
+  if (location.hash !== `#${tab}`) history[fromHistory ? 'replaceState' : 'pushState'](null, '', `${location.pathname}${location.search}#${tab}`);
+  document.querySelector('.user-pill')?.classList.toggle('pill-active', tab === 'profile');
+}
+
+// Menu link for a page, ignoring sections that are switched off (.menu-hidden)
+function visibleNavItem(tab) {
+  return document.querySelector(`.sub-menu:not(.menu-hidden) .sub-nav-item[data-tab="${tab}"]`);
+}
+
+// Brought back from the browser's memory (Back/Forward): load it afresh, which
+// sends a signed-out visitor to sign-in instead of showing the saved page
+window.addEventListener('pageshow', e => { if (e.persisted) location.reload(); });
+
+// Back / Forward: reopen the page named in the address (none: the dashboard)
+let fromHistory = false;
+window.addEventListener('popstate', () => {
+  fromHistory = true;
+  try {
+    if (location.hash) restoreTabFromUrl();
+    else switchTab('dashboard', document.querySelector(`[data-tab="dashboard"], .nav-item[onclick*="switchTab('dashboard'"]`));
+  } finally { fromHistory = false; }
+});
+
+function restoreTabFromUrl() {
+  const tab = location.hash.slice(1);
+  if (!/^[A-Za-z]+$/.test(tab) || !document.getElementById(`tab-${tab}`)) return false;
+  // A "View Results" link (?crcClass=…) reruns its own search instead.
+  if (tab === 'classResultChecker' && new URLSearchParams(location.search).has('crcClass')) return false;
+  // a page only reachable from a hidden section (e.g. Admissions) isn't reopened
+  if (!visibleNavItem(tab) && document.querySelector(`.menu-hidden .sub-nav-item[data-tab="${tab}"]`)) return false;
+  switchTab(tab, visibleNavItem(tab));
+  return true;
+}
+
 function switchTab(tab, trigger, titleOverride, subOverride) {
+  // links inside a switched-off section (e.g. Admission) stand in for the visible one
+  if (trigger?.closest?.('.menu-hidden')) trigger = visibleNavItem(tab) || null;
   document.querySelectorAll('.tab-panel').forEach(p => p.classList.remove('active'));
   document.querySelectorAll('.nav-item').forEach(n => n.classList.remove('active'));
   const panel = document.getElementById(`tab-${tab}`);
   if (!panel) return;
   panel.classList.add('active');
+  rememberTab(tab);
   if (trigger?.classList?.contains('nav-item')) trigger.classList.add('active');
   syncSidebarForTab(tab, trigger);
   const meta = TAB_META[tab] || {};
   document.getElementById('topbar-title').textContent = titleOverride || trigger?.dataset?.title || meta.title || tab;
   document.getElementById('topbar-sub').textContent = subOverride || trigger?.dataset?.sub || meta.sub || '';
   if (tab === 'settings') renderAssignments();
+  if (tab === 'pupilPhotos') spInit();
+  if (tab === 'profile') profileInit();
   if (tab === 'resultsGradebook') {
     const card = document.getElementById('gb-entry-card');
     if (card) card.style.display = 'none';
@@ -3080,7 +2900,6 @@ function switchTab(tab, trigger, titleOverride, subOverride) {
   }
   if (tab === 'emailQueue') renderEmailQueue();
   if (tab === 'admissions') loadAdmissions();
-  if (tab === 'importStudents') impInit();
   if (tab === 'studentResultChecker') srcInit();
   if (tab === 'classResultChecker') crcInit();
   if (tab === 'markDailyAttendance') mdaInit();
@@ -3089,69 +2908,48 @@ function switchTab(tab, trigger, titleOverride, subOverride) {
   if (tab === 'lessonAttendanceReport') larInit();
   if (tab === 'markStaffAttendance') msaInit();
   if (tab === 'staffAttendanceReport') sarInit();
-  if (tab === 'invoiceList') ilInit();
-  if (tab === 'classInvoiceHistory') cihInit();
-  if (tab === 'familyFeesHistory') ffhInit();
-  if (tab === 'reviewPaymentProofs') rppInit();
-  if (tab === 'successfulPayments') fspInit();
-  if (tab === 'allPaymentAttempts') apInit();
-  if (tab === 'feesDebtors') fdInit();
-  if (tab === 'expenseRequests') erInit();
-  if (tab === 'expenses') expInit();
-  if (tab === 'income') incInit();
-  if (tab === 'incomeExpensesAnalytics') ieaInit();
-  if (tab === 'monthlySalariesProcessing') mspInit();
-  if (tab === 'salaryPaymentSchedule') spsInit();
-  if (tab === 'payrollSettings') prInit();
-  if (tab === 'staffLoansAdvances') slInit();
   if (tab === 'publish') {
     const sec = document.getElementById('bs-results-section');
     if (sec) sec.style.display = 'none';
-    renderResultBatches();
     renderPublications();
     populateBroadsheetControls();
   }
   if (tab === 'classes') populateClasses();
   if (tab === 'subjects') populateSubjects();
   if (tab === 'systemSettings') loadSystemSettings();
-  if (tab === 'academicTerms') loadAcademicTermsTab();
+  if (tab === 'academicTerms') { loadAcademicTermsTab(); loadCalendarTab(); }
   if (tab === 'scoreDivisions') sdInit();
   if (tab === 'commentsBank') cbLoadComments();
-  if (tab === 'resultPrefs') switchRspTab('sheet');
+  if (tab === 'resultPrefs') { switchRspTab('sheet'); renderSignaturesPanel(); }
+  if (tab === 'signatures') sigsInit();
+  // Enroll Students / Self Registration are drawn by enrol-admin.js (e.g. after a refresh)
+  if (tab === 'addStudent' && !document.getElementById('en-body') && typeof enrolShowTab === 'function') enrolShowTab(EN.tab || 'enroll');
+  if (tab === 'selfRegistration' && !document.getElementById('sr-body') && typeof sregOpen === 'function') sregOpen(EN.sr.view || 'dashboard');
   if (tab === 'scheduleExam') populateScheduleExamSelects();
   if (tab === 'examTimetable') loadExamTimetable();
   if (tab === 'questionBank') qbInit();
   if (tab === 'instructionSets') isInit();
   if (tab === 'cbtSchedules') csInit();
   if (tab === 'cbtScores') cscInit();
+  if (tab === 'offlineCbt') ocInit();
+  if (tab === 'parents') plInit();
+  if (tab === 'families') fmInit();
+  if (tab === 'termSetup') tsInit();
+  if (tab === 'cbtGradebook') cbtgbInit();
+  // every Finance page is drawn by the finance-*.js scripts
+  if (window.FIN) FIN.open(tab);
   if (tab === 'studentTags') stInit();
   if (tab === 'classAllocation') caInit();
   if (tab === 'enrollmentHistory') ehInit();
-  if (tab === 'studentsRegistry') srInit();
+  if (tab === 'studentsRegistry') regInit();
+  if (tab === 'studentProfile' && typeof spfInit === 'function') spfInit();
+  if (tab === 'staffProfile' && typeof sfpInit === 'function') sfpInit();
+  if (tab === 'security' && typeof secInit === 'function') secInit();
+  if (tab === 'students' && !document.getElementById('vs-results') && typeof vsInit === 'function') vsInit();
   if (tab === 'communicationBook') cbkInit();
   if (tab === 'extracurricularGroups') ecgInit();
   if (tab === 'gradingSystems') initGradingSystemsTab();
   if (tab === 'configCognitive') initSkillsConfigTab();
-  // ── Finance: Store & Inventory / Accounting ──
-  if (tab === 'visitStorefront') finVisitStorefrontInit();
-  if (tab === 'posTerminal') finPosInit();
-  if (tab === 'ordersSales') finOrdersInit();
-  if (tab === 'products') finProductsInit();
-  if (tab === 'categories') finCategoriesInit();
-  if (tab === 'inventorySupply') finInventoryInit();
-  if (tab === 'storeSettings') finStoreSettingsInit();
-  if (tab === 'storefrontBanners') finBannersInit();
-  if (tab === 'storefrontHomepageSections') finSectionsInit();
-  if (tab === 'internalRequisitions') finRequisitionsInit();
-  if (tab === 'chartOfAccounts') finAccountsInit();
-  if (tab === 'journalEntries') finJournalInit();
-  if (tab === 'accountLedger') finLedgerInit();
-  if (tab === 'trialBalance') finTrialBalanceInit();
-  if (tab === 'contactsBillsInvoices') finContactsBillsInit();
-  if (tab === 'budgets') finBudgetsInit();
-  if (tab === 'bankReconciliation') finBankRecInit();
-  if (tab === 'taxCompliance') finTaxInit();
-  if (tab === 'financialReports') finReportsInit();
 }
 
 // ── GENERIC INNER SUB-TABS (finance placeholder pages) ──
@@ -3168,31 +2966,66 @@ function switchInnerTab(prefix, view, btn) {
   });
 }
 
-function openAccountSettings() {
+
+
+
+// ── PROFILE PAGE ──
+function renderUserAvatar(el, u) {
+  if (!el) return;
+  if (u?.photoPath) el.innerHTML = `<img src="/${escapeHtml(u.photoPath)}" alt="">`;
+  else el.textContent = u?.initials || '';
+}
+
+function fmtProfileDate(iso) {
+  if (!iso) return '';
+  const d = new Date(iso + 'T00:00:00');
+  return isNaN(d) ? iso : d.toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' });
+}
+
+function profileInit() {
   const u = state.user || {};
-  document.getElementById('as-avatar').textContent = u.initials || '';
+  renderUserAvatar(document.getElementById('as-avatar'), u);
   document.getElementById('as-name').textContent = u.name || '';
-  document.getElementById('as-role').textContent = u.role === 'admin' ? 'Administration' : (u.role || '');
-  document.getElementById('as-email').value = u.email || '';
+  document.getElementById('as-role').textContent = 'Administration';
+  const rows = [
+    ['Name', u.name],
+    ['Date of Birth', fmtProfileDate(u.dob)],
+    ['Gender', u.gender],
+    ['Religion', u.religion],
+    ['Blood Group', u.bloodGroup],
+    ['Phone', u.phone],
+    ['Email', u.email],
+    ['Address', u.address],
+    ['Staff No.', u.id],
+    ['Date of Appointment', fmtProfileDate(u.dateOfAppointment)],
+    ['Designation', 'Administration'],
+  ];
+  document.getElementById('as-info-table').innerHTML = rows.map(([k, v]) =>
+    `<div class="as-info-row"><span class="as-info-key">${k}</span><span class="as-info-val">${escapeHtml(String(v || '—'))}</span></div>`
+  ).join('');
+
+  renderUserAvatar(document.getElementById('pf-photo-preview'), u);
+  document.getElementById('pf-photo-file').value = '';
+  document.getElementById('pf-name').value = u.name || '';
+  document.getElementById('pf-dob').value = u.dob || '';
+  document.getElementById('pf-doa').value = u.dateOfAppointment || '';
+  document.getElementById('pf-gender').value = u.gender || '';
+  document.getElementById('pf-religion').value = u.religion || '';
+  document.getElementById('pf-blood').value = u.bloodGroup || '';
+  document.getElementById('pf-phone').value = u.phone || '';
+  document.getElementById('pf-email').value = u.email || '';
+  document.getElementById('pf-address').value = u.address || '';
+  // signature box: current signature + a fresh pad
+  const sig = document.getElementById('as-sig-preview');
+  if (u.signaturePath) { sig.src = '/' + u.signaturePath; sig.style.display = ''; }
+  else sig.style.display = 'none';
+  document.getElementById('sig-none').style.display = u.signaturePath ? 'none' : '';
+  sigInit();
+
   document.getElementById('as-pw-current').value = '';
   document.getElementById('as-pw-new').value = '';
   document.getElementById('as-pw-confirm').value = '';
-
-  const rows = [
-    ['Staff ID', u.id || '—'],
-    ['Role', u.role === 'admin' ? 'Administration' : (u.role || '—')],
-    ['Email', u.email || 'Not set'],
-  ];
-  document.getElementById('as-info-table').innerHTML = rows.map(([k, v]) =>
-    `<div class="as-info-row"><span class="as-info-key">${k}</span><span class="as-info-val">${escapeHtml(String(v))}</span></div>`
-  ).join('');
-
   switchAsTab('view', document.getElementById('as-tab-view'));
-  document.getElementById('account-settings-modal').style.display = 'flex';
-}
-
-function closeAccountSettings() {
-  document.getElementById('account-settings-modal').style.display = 'none';
 }
 
 function switchAsTab(tab, btn) {
@@ -3200,6 +3033,55 @@ function switchAsTab(tab, btn) {
   document.querySelectorAll('.as-panel').forEach(p => p.classList.remove('active'));
   if (btn) btn.classList.add('active');
   document.getElementById(`as-panel-${tab}`).classList.add('active');
+}
+
+async function previewProfilePhoto() {
+  const dataUrl = await photoInputToDataUrl('pf-photo-file');
+  const el = document.getElementById('pf-photo-preview');
+  if (dataUrl) el.innerHTML = `<img src="${dataUrl}" alt="">`;
+  else renderUserAvatar(el, state.user);
+}
+
+function sigSaved(path) {
+  state.user.signaturePath = path;
+  if (state.setup?.settings) state.setup.settings.headSignaturePath = path;
+  profileInit();
+  switchAsTab('edit', document.getElementById('as-tab-edit'));
+}
+
+async function saveProfile(btn) {
+  const val = id => document.getElementById(id)?.value.trim() || '';
+  btn.disabled = true;
+  try {
+    const body = {
+      name: val('pf-name'),
+      dob: val('pf-dob'),
+      dateOfAppointment: val('pf-doa'),
+      gender: val('pf-gender'),
+      religion: val('pf-religion'),
+      bloodGroup: val('pf-blood'),
+      phone: val('pf-phone'),
+      email: val('pf-email'),
+      address: val('pf-address'),
+      photoDataUrl: await photoInputToDataUrl('pf-photo-file'),
+    };
+    if (body.email.toLowerCase() !== String(state.user?.email || '').toLowerCase()) {
+      body.currentPassword = await askCurrentPassword('Your email receives your sign-in codes and password reset links, so changing it needs your current password.');
+      if (!body.currentPassword) return;
+    }
+    const data = await apiFetch('/api/account/profile', { method: 'PUT', body: JSON.stringify(body) });
+    state.user = data.user;
+    // Keep Settings → Signatures in step without a reload.
+    if (state.setup?.settings) state.setup.settings.headSignaturePath = data.user.signaturePath;
+    renderUserAvatar(document.getElementById('a-avatar'), data.user);
+    document.getElementById('a-name').textContent = data.user.name;
+    profileInit();
+    showToast('Profile updated');
+  } catch (err) {
+    showToast(err.message);
+  } finally {
+    btn.disabled = false;
+  }
 }
 
 function toggleAsPw(inputId, btn) {
@@ -3211,16 +3093,6 @@ function toggleAsPw(inputId, btn) {
     : '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2 2l12 12"/><path d="M1 8s2.5-4.5 7-4.5c1.1 0 2.1.25 3 .65M15 8s-1 1.8-2.9 3.15M9.4 9.4a2 2 0 0 1-2.8-2.8"/></svg>';
 }
 
-async function saveAccountEmail() {
-  const email = document.getElementById('as-email').value.trim();
-  try {
-    const data = await apiFetch('/api/account', { method: 'PUT', body: JSON.stringify({ email }) });
-    state.user = data.user;
-    showToast('Email updated');
-  } catch (err) {
-    showToast(err.message);
-  }
-}
 
 async function changeAccountPassword() {
   const currentPassword = document.getElementById('as-pw-current').value;
@@ -3242,38 +3114,6 @@ async function changeAccountPassword() {
     document.getElementById('as-pw-confirm').value = '';
   } catch (err) {
     showToast(err.message);
-  }
-}
-
-function openVerifyPaymentModal() {
-  const m = document.getElementById('verify-payment-modal');
-  if (m) m.style.display = 'flex';
-}
-
-function closeVerifyPaymentModal() {
-  const m = document.getElementById('verify-payment-modal');
-  if (m) m.style.display = 'none';
-}
-
-async function submitVerifyPayment() {
-  const method = document.getElementById('vp-method')?.value;
-  const ref = document.getElementById('vp-reference')?.value?.trim();
-  if (!method) { showToast('Select a payment method'); return; }
-  if (!ref) { showToast('Enter a payment / transaction reference'); return; }
-  try {
-    const data = await apiFetch(`/api/admin/fees/payments?reference=${encodeURIComponent(ref)}&method=${encodeURIComponent(method)}`);
-    const match = (data.payments || [])[0];
-    if (!match) { showToast(`No ${method} payment found with reference "${ref}"`); return; }
-    if (match.status === 'successful') {
-      showToast(`Payment already verified — ${match.studentName}, ${fmtNaira(match.amount)}`);
-      closeVerifyPaymentModal();
-      return;
-    }
-    await apiFetch(`/api/admin/fees/payments/${match.id}/status`, { method: 'POST', body: JSON.stringify({ status: 'successful' }) });
-    showToast(`Verified: ${match.studentName} — ${fmtNaira(match.amount)} marked successful`);
-    closeVerifyPaymentModal();
-  } catch (e) {
-    showToast(e.message);
   }
 }
 
@@ -3325,18 +3165,42 @@ function attCollectRadios(prefix, ids) {
   return records;
 }
 
-function subjectOptionsForClass(classCode, placeholder) {
+// Subject dropdowns list only the subjects assigned to the chosen class
+// (Academics → Class Subjects) — never every subject in the school.
+const CLASS_SUBJECT_PAIRS = {
+  'gb-class': ['gb-subject', 'All Subjects'],
+  'sched-exam-class': ['sched-exam-subject', '— Select Subject —'],
+  'qb-class': ['qb-subject', 'Select Subject'],
+};
+document.addEventListener('change', e => {
+  const pair = CLASS_SUBJECT_PAIRS[e.target?.id];
+  if (pair) fillSubjectsForClass(pair[0], e.target.value, pair[1]);
+}, true);
+
+function subjectsForClass(classCode) {
   const seen = new Map();
   (state.setup.classSubjects || []).filter(cs => cs.classCode === classCode).forEach(cs => {
     if (!seen.has(cs.subjectId)) seen.set(cs.subjectId, cs.subjectName);
   });
-  // Fall back to the full subject bank when this class has no explicit
-  // subject linkage set up yet, so attendance marking isn't blocked on it.
-  if (!seen.size) {
-    (state.setup.subjects || []).forEach(s => seen.set(s.id, s.name));
-  }
+  return [...seen.entries()].map(([id, name]) => ({ id, name })).sort((a, b) => a.name.localeCompare(b.name));
+}
+
+function subjectOptionsForClass(classCode, placeholder) {
+  if (!classCode) return '<option value="">Select a class first</option>';
+  const subjects = subjectsForClass(classCode);
+  if (!subjects.length) return '<option value="">No subjects assigned to this class yet</option>';
   return `<option value="">${escapeHtml(placeholder || 'Select Subject')}</option>` +
-    [...seen.entries()].map(([id, name]) => `<option value="${id}">${escapeHtml(name)}</option>`).join('');
+    subjects.map(s => `<option value="${s.id}">${escapeHtml(s.name)}</option>`).join('');
+}
+
+// Refills a subject dropdown for a class, keeping the current choice if that
+// class has it.
+function fillSubjectsForClass(selectId, classCode, placeholder) {
+  const select = document.getElementById(selectId);
+  if (!select) return;
+  const previous = select.value;
+  select.innerHTML = subjectOptionsForClass(classCode, placeholder);
+  if (previous && [...select.options].some(o => o.value === previous)) select.value = previous;
 }
 
 function attAggregate(students, records) {
@@ -3765,7 +3629,7 @@ function srcInit() {
   const sel = document.getElementById('src-class');
   if (!sel) return;
   sel.innerHTML = '<option value="">— Select Class —</option>' +
-    (state.setup.classes || []).map(c => `<option value="${c.code}">${c.label}</option>`).join('');
+    (state.setup.classes || []).map(c => `<option value="${escapeHtml(c.code)}">${escapeHtml(c.label)}</option>`).join('');
   document.getElementById('src-arm').innerHTML = '<option value="">— Select Arm —</option>';
   document.getElementById('src-list-card').style.display = 'none';
 }
@@ -3803,7 +3667,7 @@ function srcLoadList() {
       <td style="font-weight:600">${st.name}</td>
       <td style="color:var(--text-3);font-family:'DM Mono',monospace;font-size:11px">${st.id}</td>
       <td>${classLabel}</td>
-      <td><button class="bs-preview-btn" onclick="srcViewResult('${st.id}')">View Result</button></td>
+      <td><button class="bs-preview-btn" onclick="srcViewResult(${jsArg(st.id)})">View Result</button></td>
     </tr>`).join('');
 }
 
@@ -3832,7 +3696,7 @@ function crcInit() {
   const sessions = [...new Set((state.setup.resultBatches || []).map(b => b.classLabel ? b : null)
     .filter(Boolean).map(b => {
       const term = state.setup.academic;
-      return term ? `${term.session_label || ''}` : '';
+      return term ? `${term.sessionLabel || ''}` : '';
     }))].filter(Boolean);
 
   const sessionSel = document.getElementById('crc-session');
@@ -3842,15 +3706,15 @@ function crcInit() {
   // Derive unique session labels from academic_terms (use active term info)
   const academic = state.setup.academic;
   sessionSel.innerHTML = academic
-    ? `<option value="${academic.session_label || '2025-2026'}">${academic.session_label || '2025-2026'}</option>`
+    ? `<option value="${escapeHtml(academic.sessionLabel)}">${escapeHtml(academic.sessionLabel)}</option>`
     : '<option value="">No active session</option>';
 
   const exams = [...new Set((state.setup.resultBatches || []).map(b => b.examType))].filter(Boolean);
   examSel.innerHTML = '<option value="">— Select Exam —</option>' +
-    exams.map(e => `<option value="${e}">${e}</option>`).join('');
+    exams.map(e => `<option value="${escapeHtml(e)}">${escapeHtml(e)}</option>`).join('');
 
   classSel.innerHTML = '<option value="">— Select Class —</option>' +
-    (state.setup.classes || []).map(c => `<option value="${c.code}">${c.label}</option>`).join('');
+    (state.setup.classes || []).map(c => `<option value="${escapeHtml(c.code)}">${escapeHtml(c.label)}</option>`).join('');
   document.getElementById('crc-arm').innerHTML = '<option value="">— All Arms —</option>';
 
   document.getElementById('crc-availability').style.display = 'none';
@@ -3878,112 +3742,169 @@ function crcCheckAvailability() {
     avail.style.background = '#16a34a22';
     avail.style.color = '#16a34a';
     avail.style.border = '1px solid #16a34a44';
-    avail.textContent = '✔ This Result is Available';
+    avail.textContent = '✓ This result is available';
     btn.style.display = '';
   } else {
     avail.style.background = '#f8717122';
     avail.style.color = '#f87171';
     avail.style.border = '1px solid #f8717144';
-    avail.textContent = '✖ No results found for this class and exam.';
+    avail.textContent = '✕ No results found for this class and exam.';
     btn.style.display = 'none';
   }
 }
 
-async function crcBulkView() {
-  const classCode = document.getElementById('crc-class').value;
-  const examType  = document.getElementById('crc-exam').value;
-  const classArmId = document.getElementById('crc-arm')?.value || '';
-  if (!classCode || !examType) return;
+// ── PUPIL PHOTOS: click a pupil's circle, or upload many at once ──
+// Files are matched to pupils by name: the Reg No ("STU-2027-017.jpg") or the
+// pupil's name ("Chukwuebuka Onyeka.jpg", any order, middle name optional).
+let _spRows = [];
 
-  const area = document.getElementById('crc-results-area');
-  area.innerHTML = '<div style="padding:30px;text-align:center;color:var(--text-3)">Loading results…</div>';
+const spWords = s => String(s || '').toLowerCase().replace(/\.[a-z0-9]+$/, '').split(/[^a-z0-9]+/).filter(Boolean);
+const spIdKey = s => String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
 
-  try {
-    const armParam = classArmId ? `&classArmId=${encodeURIComponent(classArmId)}` : '';
-    const data = await fetch(`/api/admin/broadsheet?classCode=${classCode}&examType=${encodeURIComponent(examType)}${armParam}`).then(r => r.json());
-    if (data.error) throw new Error(data.error);
-
-    const students = data.students || [];
-    const subjects  = data.subjects || [];
-    const matrix    = data.scoreMatrix || {};
-
-    if (!students.length) {
-      area.innerHTML = '<div class="card"><div class="card-body" style="padding:24px;color:var(--text-3);text-align:center">No student results available.</div></div>';
-      return;
-    }
-
-    const classLabel = (state.setup.classes || []).find(c => c.code === classCode)?.label || classCode;
-
-    area.innerHTML = `
-      <div style="display:flex;justify-content:flex-end;margin-bottom:10px;">
-        <button class="bs-print-btn" onclick="window.print()">&#x1F5A8; Print all Results</button>
-      </div>` +
-      students.map(st => {
-        const scores = matrix[st.id] || {};
-        const rows = subjects.map(s => {
-          const sc = scores[s.id];
-          const tot = sc?.tot ?? null;
-          const g = tot != null ? bsGrade(tot) : null;
-          return `<tr>
-            <td style="text-align:left;font-weight:500">${s.name}</td>
-            <td>${sc?.ca ?? '—'}</td>
-            <td>${sc?.ex ?? '—'}</td>
-            <td style="font-weight:700">${tot ?? '—'}</td>
-            <td>${g?.grade ?? '—'}</td>
-            <td style="color:var(--text-3)">${g?.remark ?? '—'}</td>
-          </tr>`;
-        }).join('');
-
-        return `<div class="card crc-report-card">
-          <div class="card-head" style="flex-wrap:wrap;gap:8px;">
-            <span class="card-title">${st.name}</span>
-            <span style="color:var(--text-3);font-size:11px;font-family:'DM Mono',monospace">${st.id}</span>
-            <span style="margin-left:auto;font-size:12px;color:var(--text-2)">${classLabel} · ${examType}</span>
-          </div>
-          <div class="card-body" style="padding:0 0 2px;">
-            <table class="data-table">
-              <thead><tr><th style="text-align:left">Subject</th><th>C.A (40%)</th><th>Exam (60%)</th><th>Total</th><th>Grade</th><th>Remark</th></tr></thead>
-              <tbody>${rows}</tbody>
-              <tfoot><tr style="background:var(--surface-2)">
-                <td style="font-weight:700;text-align:left">Summary</td>
-                <td colspan="2"></td>
-                <td style="font-weight:700">${st.grandTotal}</td>
-                <td colspan="2" style="color:var(--text-3)">Avg: ${st.avgPct}% · Pos: ${st.position}</td>
-              </tr></tfoot>
-            </table>
-          </div>
-        </div>`;
-      }).join('');
-  } catch(e) {
-    area.innerHTML = `<div class="card"><div class="card-body" style="padding:24px;color:#f87171;text-align:center">${e.message}</div></div>`;
+function spMatchPupil(fileName) {
+  const students = state.setup?.students || [];
+  const key = spIdKey(fileName.replace(/\.[a-z0-9]+$/i, ''));
+  const byId = students.find(s => spIdKey(s.id) === key);
+  if (byId) return { student: byId, how: 'Reg No' };
+  const words = spWords(fileName).filter(w => !/^\d+$/.test(w));
+  if (!words.length) return null;
+  const sameWords = students.filter(s => {
+    const sw = spWords(s.name);
+    return sw.length === words.length && words.every(w => sw.includes(w));
+  });
+  if (sameWords.length === 1) return { student: sameWords[0], how: 'name' };
+  if (words.length >= 2) { // e.g. "Ebegue Rovine.jpg" for Ebegue Jaden Rovine
+    const subset = students.filter(s => words.every(w => spWords(s.name).includes(w)));
+    if (subset.length === 1) return { student: subset[0], how: 'name' };
   }
+  return null;
 }
 
-// ── BROADSHEET ──
+function spInit() {
+  _spRows.forEach(r => URL.revokeObjectURL(r.thumb));
+  _spRows = [];
+  document.getElementById('sp-files').value = '';
+  document.getElementById('sp-result').innerHTML = '';
+  spRender();
+}
 
-let _bsData = null;
-let _bsView = 'full';
+function spFilesChosen(input) {
+  _spRows.forEach(r => URL.revokeObjectURL(r.thumb));
+  _spRows = [...input.files].map(file => {
+    const m = spMatchPupil(file.name);
+    return { file, thumb: URL.createObjectURL(file), studentId: m?.student.id || '', how: m?.how || '' };
+  });
+  document.getElementById('sp-result').innerHTML = '';
+  spRender();
+}
 
-let GRADE_SCALE = [
-  { min:80, grade:'A', remark:'Excellent' },
-  { min:65, grade:'B', remark:'Very Good' },
-  { min:55, grade:'C', remark:'Good' },
-  { min:45, grade:'D', remark:'Fair' },
-  { min:0,  grade:'F', remark:'Fail' },
-];
-function bsGrade(pct) { return GRADE_SCALE.find(g => pct >= g.min) || GRADE_SCALE.at(-1); }
+function spSetPupil(i, studentId) {
+  _spRows[i].studentId = studentId;
+  _spRows[i].how = studentId ? 'chosen' : '';
+  spRender();
+}
 
-async function loadGradeScaleFromServer() {
-  try {
-    const data = await apiFetch('/api/admin/grade-scale');
-    if (Array.isArray(data.gradeScale) && data.gradeScale.length) {
-      GRADE_SCALE = data.gradeScale.map(r => ({ min: Number(r.min), grade: r.grade, remark: r.remark }));
+function spRender() {
+  const students = (state.setup?.students || []).slice().sort((a, b) => a.name.localeCompare(b.name));
+  const counts = {};
+  _spRows.forEach(r => { if (r.studentId) counts[r.studentId] = (counts[r.studentId] || 0) + 1; });
+  const ready = _spRows.filter(r => r.studentId).length;
+  const options = students.map(s => `<option value="${escapeHtml(s.id)}">${escapeHtml(s.name)} — ${escapeHtml(s.classCode)} (${escapeHtml(s.id)})</option>`).join('');
+  document.getElementById('sp-list').innerHTML = _spRows.map((r, i) => {
+    const st = students.find(s => s.id === r.studentId);
+    const status = !r.studentId ? '<span class="sp-tag bad">Not matched — choose the pupil</span>'
+      : counts[r.studentId] > 1 ? '<span class="sp-tag warn">Same pupil chosen twice</span>'
+      : st?.photoPath ? '<span class="sp-tag warn">Will replace their current photo</span>'
+      : `<span class="sp-tag ok">Matched${r.how === 'chosen' ? '' : ` by ${r.how}`}</span>`;
+    return `<div class="sp-row">
+      <img src="${r.thumb}" alt="">
+      <div class="sp-row-main">
+        <div class="sp-file">${escapeHtml(r.file.name)}</div>
+        <select class="ctrl-select" onchange="spSetPupil(${i}, this.value)">
+          <option value="">— Choose pupil —</option>${options.replace(`value="${escapeHtml(r.studentId)}"`, `value="${escapeHtml(r.studentId)}" selected`)}
+        </select>
+        ${status}
+      </div>
+    </div>`;
+  }).join('');
+  const notMatched = _spRows.length - ready;
+  document.getElementById('sp-summary').textContent = _spRows.length
+    ? `${_spRows.length} photo${_spRows.length === 1 ? '' : 's'} · ${ready} matched${notMatched ? ` · ${notMatched} not matched (they'll be skipped)` : ''}`
+    : '';
+  const btn = document.getElementById('sp-upload-btn');
+  btn.disabled = !ready;
+  btn.textContent = ready ? `Upload ${ready} Photo${ready === 1 ? '' : 's'}` : 'Upload Photos';
+}
+
+async function spUpload(btn) {
+  // the last file wins if one pupil was picked twice
+  const byStudent = new Map();
+  _spRows.filter(r => r.studentId).forEach(r => byStudent.set(r.studentId, r));
+  const todo = [...byStudent.values()];
+  if (!todo.length) return;
+  btn.disabled = true;
+  const progress = document.getElementById('sp-summary');
+  const saved = [];
+  const failed = [];
+  for (let i = 0; i < todo.length; i += 5) {
+    const chunk = todo.slice(i, i + 5);
+    progress.textContent = `Uploading… ${Math.min(i + chunk.length, todo.length)} of ${todo.length}`;
+    const photos = [];
+    for (const r of chunk) {
+      try { photos.push({ studentId: r.studentId, photoDataUrl: await imageToSmallDataUrl(r.file) }); }
+      catch (err) { failed.push({ name: r.file.name, error: err.message }); }
     }
-    return data.gradeScale;
+    if (!photos.length) continue;
+    try {
+      const data = await apiFetch('/api/admin/students/photos', { method: 'POST', body: JSON.stringify({ photos }) });
+      saved.push(...data.saved);
+      data.failed.forEach(f => failed.push({ name: f.studentId, error: f.error }));
+    } catch (err) {
+      photos.forEach(p => failed.push({ name: p.studentId, error: err.message }));
+    }
+  }
+  spApplySaved(saved);
+  document.getElementById('sp-result').innerHTML = `<div class="sp-done">✓ ${saved.length} photo${saved.length === 1 ? '' : 's'} saved.</div>
+    ${failed.length ? `<div class="sp-failed">${failed.length} couldn't be saved:<ul>${failed.map(f => `<li>${escapeHtml(f.name)}: ${escapeHtml(f.error)}</li>`).join('')}</ul></div>` : ''}`;
+  _spRows = _spRows.filter(r => !saved.some(s => s.studentId === r.studentId));
+  spRender();
+  btn.disabled = !_spRows.some(r => r.studentId);
+  showToast(`${saved.length} photo${saved.length === 1 ? '' : 's'} saved`);
+}
+
+function spApplySaved(saved) {
+  saved.forEach(({ studentId, photoPath }) => {
+    const st = (state.setup?.students || []).find(s => s.id === studentId);
+    if (st) st.photoPath = photoPath;
+  });
+  if (saved.length) populateStudents();
+}
+
+// Click a pupil's circle in the Student Directory to add/change one photo.
+function spPickOne(studentId) {
+  const input = document.getElementById('sp-one-file');
+  input.dataset.studentId = studentId;
+  input.value = '';
+  input.click();
+}
+
+async function spOneChosen(input) {
+  const studentId = input.dataset.studentId;
+  const file = input.files?.[0];
+  if (!studentId || !file) return;
+  try {
+    const photoDataUrl = await imageToSmallDataUrl(file);
+    const data = await apiFetch('/api/admin/students/photos', { method: 'POST', body: JSON.stringify({ photos: [{ studentId, photoDataUrl }] }) });
+    if (data.failed.length) throw new Error(data.failed[0].error);
+    spApplySaved(data.saved);
+    showToast('Photo saved');
   } catch (err) {
-    return null;
+    showToast(err.message);
   }
 }
+
+// ── REVIEW & PUBLISH / BULK RESULTS: admin-only parts ──
+// (the shared broadsheet + result-sheet viewer lives in results-review.js)
 
 function renderGradingTable(rows) {
   const tbody = document.querySelector('#grading-table tbody');
@@ -4017,19 +3938,12 @@ async function saveGradingSystem() {
   }));
   try {
     const data = await apiFetch('/api/admin/grade-scale', { method: 'POST', body: JSON.stringify({ gradeScale: rows }) });
-    GRADE_SCALE = data.gradeScale.map(r => ({ min: Number(r.min), grade: r.grade, remark: r.remark }));
+    GRADE_SCALE = data.gradeScale.map(r => ({ min: Number(r.min), grade: r.grade, remark: r.remark, gradePoint: Number(r.gradePoint) }));
     renderGradingTable(data.gradeScale);
     showToast('Grading system saved');
   } catch (err) {
     showToast(err.message);
   }
-}
-
-function togglePublishBody() {
-  const body = document.getElementById('pub-body');
-  const chev = document.getElementById('pub-chev');
-  body.classList.toggle('open');
-  chev.innerHTML = body.classList.contains('open') ? '&#9650;' : '&#9660;';
 }
 
 function populateBroadsheetControls() {
@@ -4062,6 +3976,18 @@ function renderBsEmailNote() {
   note.textContent = config.configured
     ? `Parent emails will be sent from ${config.from} through ${config.host}:${config.port}.`
     : 'SMTP is not configured — reports will still publish, but parent emails will not be sent.';
+}
+
+// Review & Publish: a published result shows only Unpublish; an unpublished
+// one shows only Publish.
+function syncPublishButtons() {
+  const classCode = document.getElementById('bs-class-sel')?.value;
+  const examType = document.getElementById('bs-exam-sel')?.value;
+  const published = (state.setup.publishedResults || []).some(p => p.classCode === classCode && p.examType === examType);
+  const pubBtn = document.getElementById('bs-publish-btn');
+  const unpubBtn = document.getElementById('bs-unpublish-btn');
+  if (pubBtn) pubBtn.style.display = published ? 'none' : '';
+  if (unpubBtn) unpubBtn.style.display = published ? '' : 'none';
 }
 
 async function publishBroadsheet() {
@@ -4109,57 +4035,13 @@ async function publishBroadsheet() {
     if (skipped.length) msg += ` (${skipped.length} student${skipped.length === 1 ? '' : 's'} had no results, skipped)`;
     showToast(msg);
 
-    const unpubBtn = document.getElementById('bs-unpublish-btn');
-    if (unpubBtn) unpubBtn.style.display = count ? '' : 'none';
+    syncPublishButtons();
   } catch (err) {
     showToast(err.message);
   } finally {
     if (btn) btn.disabled = false;
     if (label) label.textContent = originalLabel;
   }
-}
-
-function viewBroadsheet() {
-  const sec = document.getElementById('bs-results-section');
-  if (sec) sec.style.display = '';
-
-  // Populate school header
-  const classCode = document.getElementById('bs-class-sel')?.value;
-  const examLabel = document.getElementById('bs-exam-sel')?.value;
-  const cls = (state.setup.classes||[]).find(c => c.code === classCode);
-  const session = document.getElementById('bs-session-sel')?.value || state.setup.academic?.sessionLabel || '';
-  const info = state.setup.schoolInfo || {};
-  const schoolName = info.name || 'UNIQUE CHILDREN SCHOOL';
-  const address = info.address || '';
-  const email = info.email || '';
-  const phone = info.phone || '';
-  const website = info.website || '';
-
-  const hdrName = document.getElementById('bs-hdr-name');
-  const hdrAddr = document.getElementById('bs-hdr-address');
-  const hdrContact = document.getElementById('bs-hdr-contact');
-  const hdrTitle = document.getElementById('bs-hdr-title');
-
-  if (hdrName) hdrName.textContent = schoolName.toUpperCase();
-  if (hdrAddr) hdrAddr.textContent = address;
-  if (hdrContact) {
-    const parts = [];
-    if (website) parts.push(`Website: ${website}`);
-    if (phone) parts.push(`Phone: ${phone}`);
-    if (email) parts.push(`Email: ${email}`);
-    hdrContact.textContent = parts.join('  |  ');
-  }
-  if (hdrTitle) {
-    const clsLabel = cls ? `${cls.label}` : classCode || '';
-    hdrTitle.textContent = `${clsLabel} Students Result for ${examLabel} (${session})  —  Master / Broad Sheet`;
-  }
-
-  // Show/hide unpublish button based on published state
-  const published = (state.setup.publications||[]).some(p => p.classCode === classCode && p.examType === examLabel);
-  const unpubBtn = document.getElementById('bs-unpublish-btn');
-  if (unpubBtn) unpubBtn.style.display = published ? '' : 'none';
-
-  loadBroadsheet();
 }
 
 async function unpublishBroadsheet() {
@@ -4169,7 +4051,7 @@ async function unpublishBroadsheet() {
     showToast('Select a class and exam first');
     return;
   }
-  if (!confirm(`Unpublish ${examType} results for this class? Parents will no longer be able to view or have been sent these reports.`)) return;
+  if (!await uiConfirm(`Unpublish ${examType} results for this class? Parents will no longer be able to view or have been sent these reports.`)) return;
   const btn = document.getElementById('bs-unpublish-btn');
   if (btn) btn.disabled = true;
   try {
@@ -4179,7 +4061,7 @@ async function unpublishBroadsheet() {
     });
     state.setup = data.setup;
     showToast(`Unpublished ${data.unpublishedCount} report${data.unpublishedCount === 1 ? '' : 's'}`);
-    if (btn) btn.style.display = 'none';
+    syncPublishButtons();
   } catch (err) {
     showToast(err.message);
   } finally {
@@ -4189,89 +4071,13 @@ async function unpublishBroadsheet() {
 
 function previewBroadsheetResults() {
   const classCode = document.getElementById('bs-class-sel')?.value;
-  const examLabel = document.getElementById('bs-exam-sel')?.value;
-  const session = document.getElementById('bs-session-sel')?.value || '';
-  if (!classCode || !examLabel) {
-    showToast('Select a class and exam first');
-    return;
-  }
-  const params = new URLSearchParams({ bsFocus: '1', classCode, examType: examLabel, session });
-  window.open(`admin-portal.html?${params.toString()}`, '_blank', 'noopener');
-}
-
-// If opened via the "View Results" link with bsFocus params, jump straight into a
-// clean, read-only broadsheet view in this new tab (sidebar/filters/actions hidden).
-function bootstrapBroadsheetFocusMode() {
-  const params = new URLSearchParams(window.location.search);
-  if (params.get('bsFocus') !== '1') return;
-  const classCode = params.get('classCode') || '';
-  const examType = params.get('examType') || '';
-  if (!classCode || !examType) return;
-
-  document.body.classList.add('bs-focus-mode');
-  switchTab('publish', document.querySelector('[data-tab="publish"]'));
-
-  const sessionSel = document.getElementById('bs-session-sel');
-  const examSel = document.getElementById('bs-exam-sel');
-  const classSel = document.getElementById('bs-class-sel');
-  if (sessionSel && params.get('session')) sessionSel.value = params.get('session');
-  if (examSel) examSel.value = examType;
-  if (classSel) classSel.value = classCode;
-
-  viewBroadsheet();
-}
-
-function setBsView(v) {
-  _bsView = v;
-  document.getElementById('bs-btn-full').classList.toggle('active', v==='full');
-  document.getElementById('bs-btn-min').classList.toggle('active', v==='minimal');
-  if (_bsData) renderBroadsheetTable(_bsData);
-}
-
-async function loadBroadsheet() {
-  const classCode = document.getElementById('bs-class-sel').value;
-  const examLabel = document.getElementById('bs-exam-sel').value;
-  if (!classCode || !examLabel) return;
-
-  document.getElementById('bs-table-outer').innerHTML =
-    '<div style="padding:40px;text-align:center;color:var(--text-3);font-size:13px;">Loading broadsheet…</div>';
-  document.getElementById('bs-summary').style.display = 'none';
-
-  try {
-    const res = await fetch(`/api/admin/broadsheet?classCode=${classCode}&examType=${encodeURIComponent(examLabel)}`);
-    const data = await res.json();
-    if (data.error) throw new Error(data.error);
-    _bsData = data;
-    renderBroadsheetPills(data);
-    renderBroadsheetTable(data);
-    renderBroadsheetSummary(data);
-  } catch(e) {
-    document.getElementById('bs-table-outer').innerHTML =
-      `<div style="padding:40px;text-align:center;color:#f87171;font-size:13px;">${e.message}</div>`;
-  }
-}
-
-const PILL_COLORS = ['#2563eb','#16a34a','#d97706','#7c3aed','#db2777','#0891b2','#65a30d','#9a3412'];
-
-function renderBroadsheetPills(data) {
-  const bar = document.getElementById('bs-pills');
-  if (!bar) return;
-  bar.innerHTML = (data.subjects||[]).map((s,i)=>{
-    const color = PILL_COLORS[i % PILL_COLORS.length];
-    const label = s.name.length>13 ? s.name.slice(0,12)+'…' : s.name;
-    return `<span class="bs-pill" style="background:${color}" title="${s.name}">${label}</span>`;
-  }).join('');
-}
-
-function previewStudentReport(studentId) {
-  const classCode = document.getElementById('bs-class-sel')?.value;
   const examType = document.getElementById('bs-exam-sel')?.value;
   if (!classCode || !examType) {
     showToast('Select a class and exam first');
     return;
   }
-  const params = new URLSearchParams({ studentId, classCode, examType });
-  window.open(`/api/admin/reports/preview?${params.toString()}`, '_blank', 'noopener');
+  const params = new URLSearchParams({ crcClass: classCode, crcExam: examType });
+  window.open(`/admin?${params.toString()}`, '_blank', 'noopener');
 }
 
 async function saveHeadComment(studentId, textareaEl) {
@@ -4290,326 +4096,187 @@ async function saveHeadComment(studentId, textareaEl) {
   }
 }
 
-function renderBroadsheetTable(data) {
-  const subj     = data.subjects || [];
-  const students = data.students || [];
-  const matrix   = data.scoreMatrix || {};
-  const examType = data.examType || document.getElementById('bs-exam-sel')?.value || 'Final Exam';
-  const isFinal  = examType === 'Final Exam';
-  const subjMax  = data.subjMax || (isFinal ? 100 : 40);
-  const minimal  = _bsView === 'minimal' || !isFinal;
-
-  function getGradeLetter(score) {
-    if (score == null || score === '') return '—';
-    const n = (Number(score) / subjMax) * 100;
-    const found = GRADE_SCALE.find(g => n >= g.min);
-    return found ? found.grade : '—';
+function autoFillHeadRemark(studentId) {
+  const select = document.getElementById(`bs-head-remark-${studentId}`);
+  const student = _bsStudentsById[studentId];
+  if (!select || !student) return;
+  const suggestion = student.suggestedComment || '';
+  if (suggestion && !Array.from(select.options).some(o => o.value === suggestion)) {
+    const opt = document.createElement('option');
+    opt.value = suggestion;
+    opt.textContent = suggestion.length > 60 ? suggestion.slice(0,60)+'…' : suggestion;
+    select.insertBefore(opt, select.firstChild);
   }
-
-  const subjCols = minimal ? 1 : 3;
-
-  // Row 1: sticky cols (rowspan 3) + subject group headers + trailing cols (rowspan 3)
-  let thGroup = `
-    <th class="bs-sticky bs-sticky-h bs-th-num" rowspan="3" style="vertical-align:bottom;padding-bottom:8px;">#</th>
-    <th class="bs-sticky bs-sticky-h bs-th-name" rowspan="3" style="vertical-align:bottom;padding-bottom:8px;text-align:left;">Students &#x2193;</th>
-    <th class="bs-sticky bs-sticky-h bs-th-reg" rowspan="3" style="vertical-align:bottom;padding-bottom:8px;">Reg. No.</th>`;
-  subj.forEach(s => {
-    thGroup += `<th class="bs-th-subj" colspan="${subjCols}">${escapeHtml(s.name)}</th>`;
-  });
-  thGroup += `
-    <th rowspan="3" style="vertical-align:bottom;padding-bottom:8px;min-width:55px;">Grand<br>Total</th>
-    <th rowspan="3" style="vertical-align:bottom;padding-bottom:8px;min-width:55px;">Grade<br>Point<br>Average</th>
-    <th rowspan="3" class="bs-avg-cell" style="vertical-align:bottom;padding-bottom:8px;">Total Score Average %<br><small style="color:#2563eb;font-weight:400;font-size:9px;">(performance ranking)</small></th>
-    <th rowspan="3" style="vertical-align:bottom;padding-bottom:8px;min-width:80px;">Result<br>Summary</th>
-    <th rowspan="3" style="vertical-align:bottom;padding-bottom:8px;">Position</th>
-    <th rowspan="3" style="vertical-align:bottom;padding-bottom:8px;min-width:180px;">Form Teacher's Remark</th>
-    <th rowspan="3" style="vertical-align:bottom;padding-bottom:8px;min-width:180px;">Head of School's Remark</th>
-    <th class="bs-th-subj" colspan="3" style="min-width:90px;">Cognitive<br>Skills Report</th>
-    <th class="bs-th-subj" colspan="3" style="min-width:90px;">Daily Attendance<br>Report</th>
-    <th class="bs-th-subj" colspan="3" style="min-width:90px;">Lesson Attendance<br>Report</th>
-    <th rowspan="3" style="vertical-align:bottom;padding-bottom:8px;">Preview<br>Result</th>`;
-
-  // Row 2: rotated sub-col headers for subjects + attendance/cog sub-cols
-  let thSub = '';
-  if (!minimal) {
-    subj.forEach(() => {
-      thSub += `<th class="bs-th-rotated">CA (30%)<small style="display:block;font-size:8px;">(30)</small></th>
-        <th class="bs-th-rotated">Examination (70%)<small style="display:block;font-size:8px;">(70)</small></th>
-        <th class="bs-th-rotated">Total Score<small style="display:block;font-size:8px;">(100)</small></th>`;
-    });
-  } else {
-    subj.forEach(() => {
-      thSub += `<th class="bs-th-rotated">Total Score<small style="display:block;font-size:8px;">(${subjMax})</small></th>`;
-    });
-  }
-  // Cognitive + Attendance sub-cols (T/P/A)
-  for (let i = 0; i < 3; i++) {
-    thSub += `<th class="bs-th-rotated">T<small style="display:block;font-size:8px;">Total</small></th>
-      <th class="bs-th-rotated">P<small style="display:block;font-size:8px;">Present</small></th>
-      <th class="bs-th-rotated">A<small style="display:block;font-size:8px;">Absent</small></th>`;
-  }
-
-  // Row 3: score limits under subject sub-cols (blank for attendance)
-  let thLimit = '';
-  if (!minimal) {
-    subj.forEach(() => {
-      thLimit += `<th style="font-size:9px;color:var(--text-3);padding:2px 4px;">(30)</th>
-        <th style="font-size:9px;color:var(--text-3);padding:2px 4px;">(70)</th>
-        <th style="font-size:9px;color:var(--text-3);padding:2px 4px;">(100)</th>`;
-    });
-  } else {
-    subj.forEach(() => { thLimit += `<th style="font-size:9px;color:var(--text-3);padding:2px 4px;">(${subjMax})</th>`; });
-  }
-  for (let i = 0; i < 9; i++) thLimit += `<th></th>`;
-
-  // Compute grand totals for ranking
-  const studentTotals = students.map(st => {
-    const scores = matrix[st.id] || {};
-    let gt = 0, count = 0;
-    subj.forEach(s => { const sc = scores[s.id]; if (sc && sc.tot != null) { gt += sc.tot; count++; } });
-    return { st, gt, count };
-  });
-  studentTotals.sort((a,b) => b.gt - a.gt);
-  const rankMap = {};
-  studentTotals.forEach((item, i) => { rankMap[item.st.id] = i + 1; });
-
-  // Body rows
-  let tbody = '';
-  students.forEach((st, idx) => {
-    const scores = matrix[st.id] || {};
-    let grandTotal = 0, subjectCount = 0;
-
-    let scoreCells = '';
-    subj.forEach(s => {
-      const sc = scores[s.id];
-      if (sc && sc.tot != null) { grandTotal += sc.tot; subjectCount++; }
-      const grade = sc && sc.tot != null ? getGradeLetter(sc.tot) : '';
-      const hasScore = sc && sc.tot != null;
-      if (minimal) {
-        scoreCells += `<td style="text-align:center;">${hasScore
-          ? `<strong>${sc.tot}</strong><span class="bs-grade-badge">(${grade})</span>`
-          : '<span class="bs-excluded">—</span>'}</td>`;
-      } else {
-        const excluded = !hasScore;
-        scoreCells += `<td style="text-align:center;">${excluded ? '<span class="bs-excluded">Excluded</span>' : (sc.ca ?? '—')}</td>`;
-        scoreCells += `<td style="text-align:center;">${excluded ? '<span class="bs-excluded">—</span>' : (sc.ex ?? '—')}</td>`;
-        scoreCells += `<td class="bs-score-total" style="text-align:center;">${hasScore
-          ? `<strong>${sc.tot}</strong><span class="bs-grade-badge">(${grade})</span>`
-          : '<span class="bs-excluded">—</span>'}</td>`;
-      }
-    });
-
-    const maxPossible = subjectCount * subjMax;
-    const avgPct = maxPossible > 0 ? (grandTotal / maxPossible * 100).toFixed(3) : '0.000';
-    const avgNum = parseFloat(avgPct);
-    const g = bsGrade(avgNum);
-    const pos = rankMap[st.id] || idx + 1;
-    const posLabel = pos===1?'1st':pos===2?'2nd':pos===3?'3rd':`${pos}th`;
-    const posClass = pos===1?'top1':pos===2?'top2':pos===3?'top3':'';
-    const badgeClass = avgNum >= 70 ? '' : avgNum >= 50 ? 'fair' : 'poor';
-
-    tbody += `<tr>
-      <td class="bs-sticky bs-col-num">${idx + 1}</td>
-      <td class="bs-sticky bs-col-name bs-td-name">${escapeHtml(st.name)}</td>
-      <td class="bs-sticky bs-col-reg bs-td-reg">${escapeHtml(st.id||'—')}</td>
-      ${scoreCells}
-      <td class="bs-score-total" style="text-align:center;">${grandTotal}${subjectCount?`<br><small style="color:var(--text-3);font-size:9px;">/ ${subjectCount*subjMax}</small>`:''}</td>
-      <td style="text-align:center;font-weight:700;">${(grandTotal/Math.max(subjectCount,1)).toFixed(3)}</td>
-      <td class="bs-avg-cell">
-        <div class="bs-avg-pct">${avgPct}%</div>
-        <div class="bs-avg-sub">(${g.grade})</div>
-        <div class="bs-avg-track"><div class="bs-avg-fill" style="width:${Math.min(avgNum,100)}%"></div></div>
-      </td>
-      <td style="text-align:center;"><span class="bs-summary-badge ${badgeClass}">${g.remark}</span></td>
-      <td style="text-align:center;"><span class="bs-pos-badge ${posClass}">${posLabel}</span></td>
-      <td class="bs-remark-td" style="font-size:10px;color:var(--text-2);">${escapeHtml(st.teacherComment || '')}</td>
-      <td class="bs-remark-td">
-        <textarea class="bs-remark-input" data-student-id="${escapeHtml(st.id)}" rows="2" style="width:100%;min-width:160px;font-size:10px;font-family:inherit;border:1px solid var(--border);border-radius:4px;padding:4px;resize:vertical;" onchange="saveHeadComment('${escapeHtml(st.id)}', this)">${escapeHtml(st.headComment || '')}</textarea>
-      </td>
-      <td class="bs-att-cell" style="text-align:center;">—</td><td class="bs-att-cell" style="text-align:center;">—</td><td class="bs-att-cell" style="text-align:center;">—</td>
-      <td class="bs-att-cell" style="text-align:center;">—</td><td class="bs-att-cell" style="text-align:center;">—</td><td class="bs-att-cell" style="text-align:center;">—</td>
-      <td class="bs-att-cell" style="text-align:center;">—</td><td class="bs-att-cell" style="text-align:center;">—</td><td class="bs-att-cell" style="text-align:center;">—</td>
-      <td style="text-align:center;"><button class="bs-preview-btn" title="Preview result" onclick="previewStudentReport('${escapeHtml(st.id)}')">&#x1F50D;</button></td>
-    </tr>`;
-  });
-
-  const html = `<table class="bs-table" id="bs-table-el">
-    <thead>
-      <tr>${thGroup}</tr>
-      <tr>${thSub}</tr>
-      <tr>${thLimit}</tr>
-    </thead>
-    <tbody>${tbody || '<tr><td colspan="99" style="padding:30px;text-align:center;color:var(--text-3)">No results found.</td></tr>'}</tbody>
-  </table>`;
-
-  document.getElementById('bs-table-outer').innerHTML = html;
+  select.value = suggestion;
+  saveHeadComment(studentId, select);
 }
 
-function filterBroadsheetTable() {
-  const q = (document.getElementById('bs-search').value||'').toLowerCase();
-  const tbl = document.getElementById('bs-table-el');
-  if (!tbl) return;
-  tbl.querySelectorAll('tbody tr').forEach(tr => {
-    const name = (tr.cells[1]?.textContent||'').toLowerCase();
-    const reg  = (tr.cells[2]?.textContent||'').toLowerCase();
-    tr.style.display = (name.includes(q)||reg.includes(q)) ? '' : 'none';
-  });
+function crcModal(title, bodyHtml, wide) {
+  crcCloseModal();
+  const m = document.createElement('div');
+  m.id = 'crc-modal';
+  m.className = 'crc-modal';
+  m.onclick = e => { if (e.target === m) crcCloseModal(); };
+  m.innerHTML = `<div class="card crc-modal-card${wide ? ' wide' : ''}">
+    <div class="card-head"><span class="card-title">${title}</span><button class="cog-modal-close" onclick="crcCloseModal()">&#x2715;</button></div>
+    <div class="crc-modal-body">${bodyHtml}</div></div>`;
+  document.body.appendChild(m);
+  return m;
 }
 
-function renderBroadsheetSummary(data) {
-  const subj = data.subjects || [];
-  const stats = data.stats || {};
-  const subjectStats = data.subjectStats || [];
-  const students = data.students || [];
-  const matrix = data.scoreMatrix || {};
-  const studentCount = students.length;
-  const examType = data.examType || document.getElementById('bs-exam-sel')?.value || 'Final Exam';
-  const subjMax = data.subjMax || (examType === 'Final Exam' ? 100 : 40);
+function crcCloseModal() { document.getElementById('crc-modal')?.remove(); }
 
-  // Compute per-subject totals for stats table
-  const subjTotals = {};
-  const subjBest = {};  // {name, score}
-  const subjWorst = {}; // {name, score}
-  subj.forEach(s => {
-    subjTotals[s.id] = 0;
-    subjBest[s.id] = null;
-    subjWorst[s.id] = null;
-  });
-  students.forEach(st => {
-    const scores = matrix[st.id] || {};
-    subj.forEach(s => {
-      const sc = scores[s.id];
-      if (!sc || sc.tot == null) return;
-      subjTotals[s.id] += sc.tot;
-      if (!subjBest[s.id] || sc.tot > subjBest[s.id].score) subjBest[s.id] = { name: st.name, score: sc.tot };
-      if (!subjWorst[s.id] || sc.tot < subjWorst[s.id].score) subjWorst[s.id] = { name: st.name, score: sc.tot };
+async function crcEmail(id, to) {
+  const st = crcStudent(id);
+  showToast(`Sending ${st?.name || id}'s result…`);
+  try {
+    const data = await apiFetch('/api/admin/reports/email', {
+      method: 'POST',
+      body: JSON.stringify({ studentId: id, classCode: _crc.classCode, examType: _crc.examType, to }),
     });
-  });
-
-  // Compute student grand totals for best-in-class
-  const studentGT = students.map(st => {
-    const scores = matrix[st.id] || {};
-    let gt = 0, cnt = 0;
-    subj.forEach(s => { const sc = scores[s.id]; if (sc && sc.tot != null) { gt += sc.tot; cnt++; } });
-    return { name: st.name, gt, avg: cnt > 0 ? (gt / cnt).toFixed(2) : '0.00' };
-  });
-  studentGT.sort((a, b) => b.gt - a.gt);
-  const best = studentGT[0];
-
-  // Subject score averages
-  const subjAvgs = subj.map(s => {
-    const total = subjTotals[s.id] || 0;
-    const cnt = students.filter(st => { const sc = (matrix[st.id]||{})[s.id]; return sc && sc.tot != null; }).length;
-    return { s, total, cnt, avg: cnt > 0 ? (total / cnt).toFixed(2) : '0.00' };
-  });
-
-  const grandTotalSubjAvg = subjAvgs.reduce((a, v) => a + parseFloat(v.avg), 0).toFixed(2);
-  const classScoreAvg = subj.length > 0 ? (parseFloat(grandTotalSubjAvg) / subj.length).toFixed(2) : '0.00';
-
-  // Stats table
-  const statsTbody = document.getElementById('bs-stats-tbody');
-  if (statsTbody) {
-    statsTbody.innerHTML = subjAvgs.map((item, i) => {
-      const teacherEntry = (subjectStats[i] || {}).teacherName || '—';
-      const best = subjBest[item.s.id];
-      const worst = subjWorst[item.s.id];
-      return `<tr>
-        <td style="font-weight:600;">${escapeHtml(item.s.name)}</td>
-        <td style="text-align:center;">${item.total}</td>
-        <td style="text-align:center;">${item.cnt}</td>
-        <td style="text-align:center;font-weight:700;font-family:'DM Mono',monospace;">${item.avg}</td>
-        <td style="text-align:center;"><button class="bs-rank-btn" title="View ranking for ${escapeHtml(item.s.name)}" onclick="showSubjectRanking(${item.s.id}, '${escapeHtml(item.s.name)}')"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg></button></td>
-        <td style="color:#16a34a;font-size:11px;">${best ? `${escapeHtml(best.name)} (${best.score})` : '—'}</td>
-        <td style="color:#dc2626;font-size:11px;">${worst && worst !== best ? `${escapeHtml(worst.name)} (${worst.score})` : '—'}</td>
-        <td style="color:var(--text-3);">${teacherEntry}</td>
-      </tr>`;
-    }).join('') || `<tr><td colspan="8" style="padding:16px;text-align:center;color:var(--text-3)">No subject data.</td></tr>`;
+    crcCloseModal();
+    showToast(`Result sent to ${data.to}`);
+  } catch (err) {
+    showToast(err.message);
   }
-
-  // Footer stats
-  const footAvg = document.getElementById('bs-foot-avg');
-  const footCount = document.getElementById('bs-foot-count');
-  const footClassAvg = document.getElementById('bs-foot-class-avg');
-  if (footAvg) footAvg.textContent = grandTotalSubjAvg;
-  if (footCount) footCount.textContent = studentCount;
-  if (footClassAvg) footClassAvg.textContent = classScoreAvg;
-
-  // Best student row
-  const bestRow = document.getElementById('bs-best-student-row');
-  if (bestRow && best) {
-    bestRow.innerHTML = `
-      <span>${escapeHtml(best.name)}</span>
-      <span>${best.gt} / ${subj.length * subjMax}</span>
-      <span>${best.avg}</span>`;
-  }
-
-  document.getElementById('bs-summary').style.display = '';
 }
 
-function showSubjectRanking(subjectId, subjectName) {
-  if (!_bsData) return;
-  const students = _bsData.students || [];
-  const matrix   = _bsData.scoreMatrix || {};
-  const examType = _bsData.examType || document.getElementById('bs-exam-sel')?.value || 'Final Exam';
-  const subjMax  = _bsData.subjMax || (examType === 'Final Exam' ? 100 : 40);
+function crcEmailOther(id) {
+  const st = crcStudent(id);
+  crcModal('Send Result to Email', `
+    <p class="crc-modal-note">Email <strong>${escapeHtml(st?.name || id)}</strong>'s ${escapeHtml(_crc.examType)} result as a PDF attachment.</p>
+    <label class="field-label">Email Address</label>
+    <input type="email" class="field-input" id="crc-other-email" placeholder="parent@example.com" style="width:100%;box-sizing:border-box;">
+    <button class="bs-print-btn" style="width:100%;margin-top:14px;" onclick="crcEmail(${jsArg(id)}, document.getElementById('crc-other-email').value.trim())">Send Result</button>`);
+  document.getElementById('crc-other-email').focus();
+}
 
-  const ranked = students
-    .map(st => ({ name: st.name, score: matrix[st.id]?.[subjectId]?.tot ?? null }))
-    .filter(r => r.score !== null)
-    .sort((a, b) => b.score - a.score);
+function crcWhatsAppText(id) {
+  const st = crcStudent(id);
+  return `Dear Parent, please find attached ${st?.name || id}'s ${_crc.examType} result (${_crc.classLabel}). - Unique Children's School`;
+}
 
-  const rows = ranked.map((r, i) => {
-    const medal = i === 0 ? '🥇' : i === 1 ? '🥈' : i === 2 ? '🥉' : '';
-    const color = i === 0 ? 'var(--amber)' : i < 3 ? 'var(--text-2)' : 'var(--text-3)';
-    return `<tr>
-      <td class="rank-num" style="color:${color};">${medal || (i + 1)}</td>
-      <td>${escapeHtml(r.name)}</td>
-      <td class="rank-score" style="color:${i === 0 ? 'var(--green)' : 'var(--text-1)'};">${r.score}</td>
-    </tr>`;
-  }).join('') || `<tr><td colspan="3" style="padding:16px;text-align:center;color:var(--text-3);">No scores recorded.</td></tr>`;
+// WhatsApp can't receive a file through a link, so on phones we hand the PDF
+// to the share sheet (pick WhatsApp there); elsewhere we download the PDF and
+// open WhatsApp with the message ready, for the PDF to be attached.
+async function crcWhatsApp(id, phone) {
+  try {
+    const blob = await crcPdfBlob(id);
+    const file = new File([blob], crcFileName(id), { type: 'application/pdf' });
+    const text = crcWhatsAppText(id);
+    if (!phone && navigator.canShare?.({ files: [file] })) {
+      await navigator.share({ files: [file], text });
+      return;
+    }
+    await crcDownloadPdf(id);
+    window.open(`https://wa.me/${phone}?text=${encodeURIComponent(text)}`, '_blank', 'noopener');
+    crcCloseModal();
+    showToast('PDF downloaded — attach it in the WhatsApp chat');
+  } catch (err) {
+    if (err.name !== 'AbortError') showToast(err.message);
+  }
+}
 
-  const modal = document.createElement('div');
-  modal.className = 'rank-modal-overlay';
-  modal.innerHTML = `
-    <div class="rank-modal">
-      <div class="rank-modal-head">
-        <span class="rank-modal-title">Performance Ranking — ${escapeHtml(subjectName)}</span>
-        <button class="rank-modal-close" onclick="this.closest('.rank-modal-overlay').remove()">&#x2715;</button>
+function crcWhatsAppOther(id) {
+  const st = crcStudent(id);
+  crcModal('Send Result to WhatsApp', `
+    <p class="crc-modal-note">Send <strong>${escapeHtml(st?.name || id)}</strong>'s result to a WhatsApp number. The PDF downloads and WhatsApp opens with a message ready — attach the PDF there.</p>
+    <label class="field-label">WhatsApp Number</label>
+    <input type="tel" class="field-input" id="crc-wa-number" placeholder="0803 123 4567" style="width:100%;box-sizing:border-box;">
+    <button class="bs-print-btn" style="width:100%;margin-top:14px;" onclick="crcWhatsAppSend(${jsArg(id)})">Open WhatsApp</button>`);
+  document.getElementById('crc-wa-number').focus();
+}
+
+function crcWhatsAppSend(id) {
+  let digits = document.getElementById('crc-wa-number').value.replace(/\D/g, '');
+  if (digits.startsWith('0')) digits = '234' + digits.slice(1); // local Nigerian format
+  if (digits.length < 10) return showToast('Enter a valid WhatsApp number');
+  crcWhatsApp(id, digits);
+}
+
+function crcAnalysis(id) {
+  const { data } = _crc;
+  const st = crcStudent(id);
+  if (!st) return;
+  const scores = data.scoreMatrix[id] || {};
+  const rows = data.subjects
+    .filter(sub => scores[sub.id]?.tot != null)
+    .map(sub => {
+      const tot = scores[sub.id].tot;
+      const avg = data.subjectStats.find(s => s.id === sub.id)?.average ?? 0;
+      return { name: sub.name, tot, avg, diff: +(tot - avg).toFixed(1), rank: data.subjectRanks?.[sub.id]?.[id], grade: bsGrade(tot) };
+    });
+  const byScore = [...rows].sort((a, b) => b.tot - a.tot);
+  const best = byScore.slice(0, 3);
+  const weak = byScore.slice(-3).reverse().filter(r => !best.includes(r));
+  const above = rows.filter(r => r.diff >= 0).length;
+  const overall = bsGrade(st.avgPct);
+  const classAvg = data.stats?.classScoreAverage ?? 0;
+  const list = arr => arr.map(r => `${escapeHtml(r.name)} (${r.tot})`).join(', ') || '—';
+  const summary = `${escapeHtml(st.name)} scored an average of <strong>${st.avgPct}%</strong> (${overall.grade} – ${escapeHtml(overall.remark)}), ` +
+    `placing <strong>${escapeHtml(String(st.position))} of ${data.students.length}</strong> in ${escapeHtml(_crc.classLabel)}. ` +
+    `The class average is ${classAvg}%, so this is <strong>${st.avgPct >= classAvg ? 'above' : 'below'}</strong> the class average. ` +
+    `${above} of ${rows.length} subjects are at or above the class average for that subject.`;
+
+  crcModal(`Result Analysis — ${escapeHtml(st.name)}`, `
+    <div class="crc-stats">
+      <div><span>Average</span><strong>${st.avgPct}%</strong></div>
+      <div><span>Position</span><strong>${escapeHtml(String(st.position))} / ${data.students.length}</strong></div>
+      <div><span>Total Score</span><strong>${st.grandTotal} / ${st.maxPossible}</strong></div>
+      <div><span>Overall Grade</span><strong>${overall.grade}</strong></div>
+    </div>
+    <p class="crc-modal-note">${summary}</p>
+    <p class="crc-modal-note"><strong>Strongest:</strong> ${list(best)}<br><strong>Needs attention:</strong> ${list(weak)}</p>
+    <div style="overflow-x:auto;"><table class="data-table crc-analysis-table">
+      <thead><tr><th style="text-align:left">Subject</th><th>Score</th><th>Class Avg</th><th>+/−</th><th>Subject Pos.</th><th>Grade</th></tr></thead>
+      <tbody>${rows.map(r => `<tr>
+        <td style="text-align:left">${escapeHtml(r.name)}</td><td><strong>${r.tot}</strong></td><td>${r.avg}</td>
+        <td style="color:${r.diff >= 0 ? '#16a34a' : '#dc2626'};font-weight:600">${r.diff >= 0 ? '+' : ''}${r.diff}</td>
+        <td>${r.rank ?? '—'}</td><td>${r.grade.grade}</td></tr>`).join('')}</tbody>
+    </table></div>`, true);
+}
+
+async function crcFees(id) {
+  const st = crcStudent(id);
+  const m = crcModal(`Fees — ${escapeHtml(st?.name || id)}`, '<div class="crc-modal-note">Loading fees…</div>', true);
+  try {
+    const data = await apiFetch(`/api/admin/fees/history?studentId=${encodeURIComponent(id)}`);
+    const s = data.students[0];
+    const body = m.querySelector('.crc-modal-body');
+    body.innerHTML = `
+      <div class="crc-stats">
+        <div><span>Invoiced</span><strong>${fmtNaira(s.totals.invoiced)}</strong></div>
+        <div><span>Paid</span><strong style="color:#16a34a">${fmtNaira(s.totals.paid)}</strong></div>
+        <div><span>Balance</span><strong style="color:${s.totals.balance > 0 ? '#dc2626' : '#16a34a'}">${fmtNaira(s.totals.balance)}</strong></div>
       </div>
-      <div class="rank-modal-body">
-        <table class="rank-table">
-          <thead><tr><th>#</th><th>Student</th><th>Score / ${subjMax}</th></tr></thead>
-          <tbody>${rows}</tbody>
-        </table>
-      </div>
-    </div>`;
-  modal.addEventListener('click', e => { if (e.target === modal) modal.remove(); });
-  document.body.appendChild(modal);
+      ${s.invoices.length ? `<div style="overflow-x:auto;"><table class="data-table">
+        <thead><tr><th style="text-align:left">Fee</th><th>Amount</th><th>Paid</th><th>Balance</th><th>Due</th><th>Status</th></tr></thead>
+        <tbody>${s.invoices.map(inv => `<tr>
+          <td style="text-align:left">${escapeHtml(inv.description || inv.feeType || '')}</td>
+          <td>${fmtNaira(inv.amount)}</td><td>${fmtNaira(inv.paid)}</td><td>${fmtNaira(inv.balance)}</td>
+          <td>${escapeHtml(inv.dueDate || '—')}</td>
+          <td style="text-transform:capitalize;font-weight:600;color:${inv.status === 'paid' ? '#16a34a' : inv.status === 'partial' ? '#d97706' : '#dc2626'}">${inv.status}${inv.overdue ? ' (overdue)' : ''}</td>
+        </tr>`).join('')}</tbody></table></div>`
+        : '<div class="crc-modal-note">No fee invoices for this pupil yet.</div>'}`;
+  } catch (err) {
+    m.querySelector('.crc-modal-body').innerHTML = `<div class="crc-modal-note" style="color:#dc2626">${escapeHtml(err.message)}</div>`;
+  }
 }
 
-function exportBroadsheetCSV() {
-  if (!_bsData) { showToast('Load a broadsheet first','warn'); return; }
-  const subj     = _bsData.subjects || [];
-  const students = _bsData.students || [];
-  const matrix   = _bsData.scoreMatrix || {};
-  const examType = _bsData.examType || document.getElementById('bs-exam-sel')?.value || 'Final Exam';
-  const subjMax  = _bsData.subjMax || (examType === 'Final Exam' ? 100 : 40);
-
-  const headers = ['#','Name','Reg No',...subj.map(s=>s.name+' Total'),'Grand Total','Avg%'];
-  const rows = students.map((st,i) => {
-    const scores = matrix[st.id]||{};
-    const totals = subj.map(s => scores[s.id]?.tot ?? '');
-    const grand  = totals.reduce((a,v) => a + (Number(v)||0), 0);
-    const maxP   = subj.length * subjMax;
-    const avg    = maxP > 0 ? Math.round(grand/maxP*100) : 0;
-    return [i+1, st.name, st.id||'', ...totals, grand, avg+'%'];
-  });
-
-  const csv = [headers, ...rows].map(r => r.map(v=>`"${String(v).replace(/"/g,'""')}"`).join(',')).join('\n');
-  const a = document.createElement('a');
-  a.href = 'data:text/csv;charset=utf-8,' + encodeURIComponent(csv);
-  a.download = 'broadsheet.csv';
-  a.click();
+// "View Results" on Review & Publish opens this checker in a new tab with the
+// class and exam already chosen (?crcClass=…&crcExam=…).
+function bootstrapClassResultLink() {
+  const params = new URLSearchParams(window.location.search);
+  const classCode = params.get('crcClass');
+  const examType = params.get('crcExam');
+  if (!classCode || !examType) return;
+  switchTab('classResultChecker', document.querySelector('[data-tab="classResultChecker"]'));
+  const examSel = document.getElementById('crc-exam');
+  if (![...examSel.options].some(o => o.value === examType)) examSel.add(new Option(examType, examType));
+  examSel.value = examType;
+  document.getElementById('crc-class').value = classCode;
+  crcLoadArms();
+  crcBulkView();
 }
 
 // ── SYSTEM SETTINGS ──
@@ -4619,9 +4286,8 @@ function populateScheduleExamSelects() {
   const classSel = document.getElementById('sched-exam-class');
   const subjSel  = document.getElementById('sched-exam-subject');
   if (classSel) classSel.innerHTML = '<option value="">— Select Class —</option>' +
-    (state.setup.classes||[]).map(c=>`<option value="${c.code}">${c.label}</option>`).join('');
-  if (subjSel) subjSel.innerHTML = '<option value="">— Select Subject —</option>' +
-    (state.setup.subjects||[]).map(s=>`<option value="${s.id}">${s.name}</option>`).join('');
+    (state.setup.classes||[]).map(c=>`<option value="${escapeHtml(c.code)}">${escapeHtml(c.label)}</option>`).join('');
+  if (subjSel) fillSubjectsForClass('sched-exam-subject', classSel?.value || '', '— Select Subject —');
 }
 
 async function submitScheduleExam() {
@@ -4671,7 +4337,7 @@ async function loadExamTimetable() {
 }
 
 async function deleteExamScheduleEntry(id) {
-  if (!confirm('Remove this exam from the timetable?')) return;
+  if (!await uiConfirm('Remove this exam from the timetable?')) return;
   try {
     await apiFetch(`/api/admin/exam-schedule/${id}`, { method: 'DELETE' });
     showToast('Removed from timetable');
@@ -4684,16 +4350,58 @@ async function deleteExamScheduleEntry(id) {
 // ── E-CLASS: CBT QUESTION BANK ──
 
 let qbQuestions = [];
+// The sessions and terms a bank can be for, the exams (Mid-Term Exam / Final Exam) and the current term
+let qbBanks = { terms: [], examTypes: ['Mid-Term Exam', 'Final Exam'], current: null };
 
-function qbInit() {
+// Fills one set of Session / Term / Exam pickers (ids prefix-session, prefix-term,
+// prefix-exam). withAll adds "All" choices, for filtering the list.
+function qbFillBankPickers(prefix, value = {}, withAll = false) {
+  const sessions = [...new Set(qbBanks.terms.map(t => t.sessionLabel))];
+  if (value.sessionLabel && !sessions.includes(value.sessionLabel)) sessions.unshift(value.sessionLabel);
+  const sessSel = document.getElementById(`${prefix}-session`);
+  sessSel.innerHTML = (withAll ? '<option value="">All Sessions</option>' : '') +
+    sessions.map(s => `<option value="${escapeHtml(s)}">${escapeHtml(s)}</option>`).join('');
+  sessSel.value = value.sessionLabel ?? (withAll ? '' : sessions[0] || '');
+  qbFillTermPicker(prefix, value.termLabel, withAll);
+  const examSel = document.getElementById(`${prefix}-exam`);
+  examSel.innerHTML = (withAll ? '<option value="">Mid-Term and Final</option>' : '') +
+    qbBanks.examTypes.map(t => `<option value="${escapeHtml(t)}">${escapeHtml(t)}</option>`).join('');
+  examSel.value = value.examType ?? (withAll ? '' : qbBanks.examTypes[0]);
+}
+function qbFillTermPicker(prefix, termLabel, withAll) {
+  const session = document.getElementById(`${prefix}-session`).value;
+  const terms = [...new Set(qbBanks.terms.filter(t => !session || t.sessionLabel === session).map(t => t.termLabel))].sort();
+  if (termLabel && !terms.includes(termLabel)) terms.push(termLabel);
+  const termSel = document.getElementById(`${prefix}-term`);
+  termSel.innerHTML = (withAll ? '<option value="">All Terms</option>' : '') +
+    terms.map(t => `<option value="${escapeHtml(t)}">${escapeHtml(t)}</option>`).join('');
+  termSel.value = termLabel && terms.includes(termLabel) ? termLabel : (withAll ? '' : terms[0] || '');
+}
+function qbPickedBank(prefix) {
+  return {
+    sessionLabel: document.getElementById(`${prefix}-session`).value,
+    termLabel: document.getElementById(`${prefix}-term`).value,
+    examType: document.getElementById(`${prefix}-exam`).value,
+  };
+}
+const qbBankText = b => [b.sessionLabel, b.termLabel, b.examType].filter(Boolean).join(' · ');
+// a Session picker changed (prefix given): its Term list follows. The list's own filters reload it.
+function qbBankFilterChanged(prefix) {
+  if (prefix) qbFillTermPicker(prefix, document.getElementById(`${prefix}-term`).value, prefix === 'qb');
+  if ((!prefix || prefix === 'qb') && document.getElementById('qb-bank-card').style.display !== 'none') qbGoToBank();
+}
+
+async function qbInit() {
   if (!state.setup) return;
   const classSel = document.getElementById('qb-class');
   const subjSel = document.getElementById('qb-subject');
   if (classSel) classSel.innerHTML = '<option value="">Select Class</option>' +
     (state.setup.classes || []).map(c => `<option value="${c.code}">${escapeHtml(c.label)}</option>`).join('');
-  if (subjSel) subjSel.innerHTML = '<option value="">Select Subject</option>' +
-    (state.setup.subjects || []).map(s => `<option value="${s.id}">${escapeHtml(s.name)}</option>`).join('');
+  if (subjSel) fillSubjectsForClass('qb-subject', classSel?.value || '', 'Select Subject');
   document.getElementById('qb-bank-card').style.display = 'none';
+  try { qbBanks = await apiFetch('/api/cbt/question-banks'); } catch (err) { showToast(err.message); }
+  // opens on this term's banks (mid-term and final); choose "All" to see every term
+  qbFillBankPickers('qb', { sessionLabel: qbBanks.current?.sessionLabel || '', termLabel: qbBanks.current?.termLabel || '', examType: '' }, true);
 }
 
 async function qbGoToBank() {
@@ -4706,16 +4414,19 @@ async function qbGoToBank() {
   card.style.display = 'block';
   const classLabel = classSel.selectedOptions[0]?.textContent || classCode;
   const subjectName = subjSel.selectedOptions[0]?.textContent || '';
-  document.getElementById('qb-bank-title').textContent = `QUESTION BANK : ${subjectName.toUpperCase()} | ${classLabel.toUpperCase()}`;
+  const bank = qbPickedBank('qb');
+  document.getElementById('qb-bank-title').textContent =
+    `QUESTION BANK : ${subjectName.toUpperCase()} | ${classLabel.toUpperCase()} | ${(qbBankText(bank) || 'ALL SESSIONS, TERMS AND EXAMS').toUpperCase()}`;
   const tbody = document.getElementById('qb-tbody');
-  tbody.innerHTML = '<tr><td colspan="8" style="padding:20px;text-align:center;color:var(--text-3)">Loading…</td></tr>';
+  tbody.innerHTML = '<tr><td colspan="9" style="padding:20px;text-align:center;color:var(--text-3)">Loading…</td></tr>';
   try {
-    const data = await apiFetch(`/api/admin/cbt/questions?classCode=${encodeURIComponent(classCode)}&subjectId=${encodeURIComponent(subjectId)}`);
+    const params = new URLSearchParams({ classCode, subjectId, ...bank });
+    const data = await apiFetch(`/api/admin/cbt/questions?${params}`);
     qbQuestions = data.questions || [];
     qbPopulateTagFilter();
     qbRender();
   } catch (err) {
-    tbody.innerHTML = `<tr><td colspan="8" style="padding:20px;text-align:center;color:var(--red)">${escapeHtml(err.message)}</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="9" style="padding:20px;text-align:center;color:var(--red)">${escapeHtml(err.message)}</td></tr>`;
   }
 }
 
@@ -4755,7 +4466,9 @@ function qbRender() {
   if (toFilter) rows = rows.filter(r => r.createdAt <= toFilter + 'T23:59:59');
 
   if (!rows.length) {
-    tbody.innerHTML = '<tr><td colspan="8" style="padding:20px;text-align:center;color:var(--text-3)">No questions / match found</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="9" style="padding:20px;text-align:center;color:var(--text-3)">' + (qbQuestions.length
+      ? 'No questions match these filters'
+      : 'No questions in this bank yet. Add one, or pull questions in from another bank.') + '</td></tr>';
     pag.innerHTML = 'Showing 0 to 0 of 0 entries';
     return;
   }
@@ -4767,6 +4480,7 @@ function qbRender() {
         <a href="javascript:void(0)" onclick="qbOpenEditQuestion(${r.id})">${escapeHtml(r.questionText)}</a>
         <div style="font-size:11px;color:var(--text-3);">${r.marks} Mark${Number(r.marks) === 1 ? '' : 's'}${r.archived ? ' &middot; <span style="color:var(--red);">Archived</span>' : ''}</div>
       </td>
+      <td style="white-space:nowrap;font-size:12px;">${escapeHtml(r.sessionLabel || '')} · ${escapeHtml(r.termLabel || '')}<div style="color:var(--text-3);">${escapeHtml(r.examType || '')}</div></td>
       <td>${escapeHtml(r.questionType)}</td>
       <td>${r.optionCount || 0}</td>
       <td>${r.vetted ? '<span style="color:var(--green);font-weight:700;">Yes</span>' : '<span style="color:var(--text-3);">No</span>'}</td>
@@ -4795,7 +4509,8 @@ async function qbApplyBulk() {
   if (!ids.length) { showToast('Select at least one question'); return; }
   if (!action) { showToast('Choose an action'); return; }
   if (action === 'print') { qbPrintSelected(ids); return; }
-  if (action === 'delete' && !confirm(`Delete ${ids.length} question(s)? This cannot be undone.`)) return;
+  if (action === 'copy') { qbOpenCopy(ids); return; }
+  if (action === 'delete' && !await uiConfirm(`Delete ${ids.length} question(s)? This cannot be undone.`)) return;
   try {
     await apiFetch('/api/admin/cbt/questions/bulk', { method: 'POST', body: JSON.stringify({ ids, action }) });
     showToast('Done');
@@ -4831,9 +4546,43 @@ function qbOpenNewQuestion() {
   document.getElementById('qbn-explanation').value = '';
   document.getElementById('qbn-type').value = 'Multiple Choice Question';
   document.getElementById('qbn-option-count').value = '4';
+  // saved into the bank being looked at (this term, mid-term, where the list shows "All")
+  const viewing = qbPickedBank('qb');
+  qbFillBankPickers('qbn', {
+    sessionLabel: viewing.sessionLabel || qbBanks.current?.sessionLabel,
+    termLabel: viewing.termLabel || qbBanks.current?.termLabel,
+    examType: viewing.examType || 'Mid-Term Exam',
+  });
   qbToggleOptionsUI();
   qbRenderOptionRows();
   document.getElementById('qb-question-modal').style.display = 'flex';
+}
+
+function qbOpenCopy(ids) {
+  qbCopyIds = ids;
+  document.getElementById('qbc-note').textContent =
+    `Copy ${ids.length} question${ids.length === 1 ? '' : 's'} into another bank of this class and subject. The originals stay where they are. Questions already in that bank are skipped.`;
+  qbFillBankPickers('qbc', { sessionLabel: qbBanks.current?.sessionLabel, termLabel: qbBanks.current?.termLabel, examType: 'Final Exam' });
+  document.getElementById('qb-copy-modal').style.display = 'flex';
+}
+let qbCopyIds = [];
+function qbCloseCopy() { document.getElementById('qb-copy-modal').style.display = 'none'; }
+async function qbSubmitCopy() {
+  const bank = qbPickedBank('qbc');
+  if (!bank.sessionLabel || !bank.termLabel || !bank.examType) { showToast('Choose the session, term and exam'); return; }
+  const btn = document.getElementById('qbc-save-btn');
+  btn.disabled = true;
+  try {
+    const data = await apiFetch('/api/admin/cbt/questions/copy', { method: 'POST', body: JSON.stringify({ ids: qbCopyIds, ...bank }) });
+    showToast(`${data.copied} question${data.copied === 1 ? '' : 's'} copied to ${qbBankText(bank)}` +
+      (data.skipped ? ` (${data.skipped} already there)` : ''));
+    qbCloseCopy();
+    qbGoToBank();
+  } catch (err) {
+    showToast(err.message);
+  } finally {
+    btn.disabled = false;
+  }
 }
 
 function qbOpenEditQuestion(id) {
@@ -4849,6 +4598,7 @@ function qbOpenEditQuestion(id) {
   document.getElementById('qbn-explanation').value = q.answerExplanation || '';
   document.getElementById('qbn-type').value = q.questionType;
   document.getElementById('qbn-option-count').value = String(Math.max(1, (q.options || []).length || 4));
+  qbFillBankPickers('qbn', { sessionLabel: q.sessionLabel, termLabel: q.termLabel, examType: q.examType });
   qbToggleOptionsUI();
   qbRenderOptionRows(q.options || []);
   document.getElementById('qb-question-modal').style.display = 'flex';
@@ -4896,7 +4646,9 @@ async function qbSubmitQuestion() {
     })).filter(o => o.text);
   }
   if (!questionText) { showToast('Question text is required'); return; }
-  const payload = { classCode, subjectId, questionType, questionText, marks, helperHint, tags, answerExplanation, options };
+  const bank = qbPickedBank('qbn');
+  if (!bank.sessionLabel || !bank.termLabel || !bank.examType) { showToast('Choose the question bank (session, term and exam)'); return; }
+  const payload = { classCode, subjectId, questionType, questionText, marks, helperHint, tags, answerExplanation, options, ...bank };
   try {
     if (id) {
       await apiFetch(`/api/admin/cbt/questions/${id}`, { method: 'PUT', body: JSON.stringify(payload) });
@@ -4918,7 +4670,7 @@ async function qbToggleVet(id) {
   } catch (err) { showToast(err.message); }
 }
 async function qbDeleteQuestion(id) {
-  if (!confirm('Delete this question?')) return;
+  if (!await uiConfirm('Delete this question?')) return;
   try {
     await apiFetch(`/api/admin/cbt/questions/${id}`, { method: 'DELETE' });
     showToast('Question deleted');
@@ -4953,7 +4705,7 @@ async function isLoad() {
 function isPreview(id) {
   const row = isCache.find(r => r.id === id);
   if (!row) return;
-  alert(`${row.title}\n\n${row.instructions}`);
+  uiNotice(row.title, row.instructions);
 }
 function isOpenNew() {
   document.getElementById('isn-title').value = '';
@@ -4976,7 +4728,7 @@ async function isSubmitNew() {
   } catch (err) { showToast(err.message); }
 }
 async function isDelete(id) {
-  if (!confirm('Delete this instruction set?')) return;
+  if (!await uiConfirm('Delete this instruction set?')) return;
   try {
     await apiFetch(`/api/admin/cbt/instruction-sets/${id}`, { method: 'DELETE' });
     showToast('Deleted');
@@ -4999,7 +4751,7 @@ async function csInit() {
   if (csForExam) csForExam.innerHTML = '<option value="">All</option>' +
     (state.setup.examTypes || []).map(t => `<option value="${escapeHtml(t)}">${escapeHtml(t)}</option>`).join('');
   const csnForExam = document.getElementById('csn-for-exam');
-  if (csnForExam) csnForExam.innerHTML = '<option value="">— Select —</option>' +
+  if (csnForExam) csnForExam.innerHTML = '<option value="">Mid-Term and Final</option>' +
     (state.setup.examTypes || []).map(t => `<option value="${escapeHtml(t)}">${escapeHtml(t)}</option>`).join('');
   const classesWrap = document.getElementById('csn-classes');
   if (classesWrap) classesWrap.innerHTML = (state.setup.classes || []).filter(c => !c.archived).map(c => `
@@ -5009,7 +4761,10 @@ async function csInit() {
   `).join('');
   try {
     const data = await apiFetch('/api/admin/academic-sessions');
+    csTerms = data.sessions || [];
     const sessions = [...new Set((data.sessions || []).map(s => s.sessionLabel))];
+    const newSess = document.getElementById('csn-session');
+    if (newSess) newSess.innerHTML = sessions.map(s => `<option value="${escapeHtml(s)}">${escapeHtml(s)}</option>`).join('');
     const sessSel = document.getElementById('cs-session');
     if (sessSel) {
       sessSel.innerHTML = '<option value="">All</option>' + sessions.map(s => `<option value="${escapeHtml(s)}">${escapeHtml(s)}</option>`).join('');
@@ -5051,8 +4806,8 @@ async function csLoadSchedules() {
           <div style="display:flex;justify-content:space-between;align-items:center;margin-top:10px;">
             <span style="background:var(--black-3);border-radius:20px;padding:2px 10px;font-size:11px;font-weight:700;">Classes: ${s.classCount}</span>
             <div style="display:flex;gap:6px;">
-              <button class="post-btn" style="padding:4px 10px;font-size:11px;" onclick="csdOpen(${s.id})">View Schedule &rsaquo;</button>
-              <button class="del-btn" style="padding:4px 10px;font-size:11px;" onclick="csArchiveToggle(${s.id}, ${s.archived})">${s.archived ? 'Unarchive' : 'Archive'}</button>
+              <button class="post-btn" style="padding:4px 10px;font-size:11px;" onclick="csdOpen(${s.id})">View Schedule</button>
+              <button class="btn-outline" style="padding:4px 10px;font-size:11px;" onclick="csArchiveToggle(${s.id}, ${s.archived})">${s.archived ? 'Unarchive' : 'Archive'}</button>
             </div>
           </div>
         </div>
@@ -5063,10 +4818,20 @@ async function csLoadSchedules() {
   }
 }
 
+// the school's sessions and terms, so a schedule's labels match its question bank exactly
+let csTerms = [];
+function csFillTermPicker(termLabel) {
+  const session = document.getElementById('csn-session').value;
+  const terms = [...new Set(csTerms.filter(t => t.sessionLabel === session).map(t => t.termLabel))].sort();
+  const sel = document.getElementById('csn-term');
+  sel.innerHTML = terms.map(t => `<option value="${escapeHtml(t)}">${escapeHtml(t)}</option>`).join('');
+  if (termLabel && terms.includes(termLabel)) sel.value = termLabel;
+}
+
 function csOpenNew() {
   document.getElementById('csn-title').value = '';
   document.getElementById('csn-session').value = state.setup?.academic?.sessionLabel || '';
-  document.getElementById('csn-term').value = state.setup?.academic?.termLabel || '';
+  csFillTermPicker(state.setup?.academic?.termLabel || '');
   document.getElementById('csn-for-exam').value = '';
   document.getElementById('csn-start-date').value = '';
   document.querySelectorAll('.csn-class-check').forEach(cb => cb.checked = false);
@@ -5111,7 +4876,12 @@ async function csdOpen(scheduleId) {
   try {
     const data = await apiFetch(`/api/admin/cbt/schedules/${scheduleId}`);
     const s = data.schedule;
-    document.getElementById('cs-detail-title').textContent = `Schedule for: ${s.title} | ${s.termLabel} | ${s.sessionLabel}`;
+    // one title: the schedule's name, with term and session underneath; the top bar says where you are
+    document.getElementById('cs-detail-name').textContent = s.title;
+    document.getElementById('cs-detail-meta').textContent = [s.termLabel, s.sessionLabel].filter(Boolean).join(' · ');
+    document.getElementById('cs-page-header').style.display = 'none';
+    document.getElementById('cs-detail-header').style.display = '';
+    document.getElementById('topbar-sub').textContent = s.title;
     document.getElementById('cs-list-card').style.display = 'none';
     document.getElementById('cs-list-card-2').style.display = 'none';
     document.getElementById('cs-detail-card').style.display = 'block';
@@ -5128,6 +4898,12 @@ function csdClose() {
   csCurrentScheduleId = null;
   const detail = document.getElementById('cs-detail-card');
   if (detail) detail.style.display = 'none';
+  const head = document.getElementById('cs-detail-header');
+  if (head) head.style.display = 'none';
+  const listHead = document.getElementById('cs-page-header');
+  if (listHead) listHead.style.display = '';
+  const sub = document.getElementById('topbar-sub');
+  if (sub && document.getElementById('tab-cbtSchedules')?.classList.contains('active')) sub.textContent = 'Computer-Based Test Schedules';
   const list1 = document.getElementById('cs-list-card');
   const list2 = document.getElementById('cs-list-card-2');
   if (list1) list1.style.display = 'block';
@@ -5175,7 +4951,7 @@ async function csdLoadSubjects() {
         <td>${r.visibleToStudents ? 'Yes' : 'No'}</td>
         <td>
           <button class="post-btn" style="padding:3px 8px;font-size:11px;" onclick="csdSetStatus(${r.id},'live')" ${r.status === 'live' ? 'disabled' : ''} title="Start">&#9654;</button>
-          <button class="del-btn" style="padding:3px 8px;font-size:11px;" onclick="csdSetStatus(${r.id},'closed')" ${r.status === 'closed' ? 'disabled' : ''} title="Stop">&#9632;</button>
+          <button class="btn-outline" style="padding:3px 8px;font-size:11px;" onclick="csdSetStatus(${r.id},'closed')" ${r.status === 'closed' ? 'disabled' : ''} title="Stop">&#9632;</button>
         </td>
         <td>
           <select class="ctrl-select" style="font-size:11px;padding:4px;" onchange="csdRowOptionSelected(this, ${r.id})">
@@ -5201,7 +4977,7 @@ async function csdApplyBulk() {
   const ids = [...document.querySelectorAll('.csd-row-check:checked')].map(cb => Number(cb.value));
   if (!ids.length) { showToast('Select at least one row'); return; }
   if (action === 'delete') {
-    if (!confirm(`Delete ${ids.length} scheduled subject(s)?`)) return;
+    if (!await uiConfirm(`Delete ${ids.length} scheduled subject(s)?`)) return;
     try {
       await Promise.all(ids.map(id => apiFetch(`/api/admin/cbt/schedule-subjects/${id}`, { method: 'DELETE' })));
       showToast('Deleted');
@@ -5220,13 +4996,14 @@ function csdRowOptionSelected(select, id) {
 
 async function csdSetStatus(id, status) {
   try {
-    await apiFetch(`/api/admin/cbt/schedule-subjects/${id}/status`, { method: 'PUT', body: JSON.stringify({ status }) });
+    const data = await apiFetch(`/api/admin/cbt/schedule-subjects/${id}/status`, { method: 'PUT', body: JSON.stringify({ status }) });
+    if (data?.warning) uiNotice('Saved, but pupils can\'t write it online', data.warning);
     csdLoadSubjects();
   } catch (err) { showToast(err.message); }
 }
 
 async function csdDeleteRow(id) {
-  if (!confirm('Delete this scheduled subject?')) return;
+  if (!await uiConfirm('Delete this scheduled subject?')) return;
   try {
     await apiFetch(`/api/admin/cbt/schedule-subjects/${id}`, { method: 'DELETE' });
     showToast('Deleted');
@@ -5284,11 +5061,13 @@ async function csdSubmitAddSubjects() {
     return;
   }
   try {
-    await apiFetch(`/api/admin/cbt/schedules/${csCurrentScheduleId}/subjects`, {
+    const data = await apiFetch(`/api/admin/cbt/schedules/${csCurrentScheduleId}/subjects`, {
       method: 'POST',
       body: JSON.stringify({ classCode, classArmIds, subjectIds, durationMinutes, examDate, examTime, supervisorId, mode, venue, visibleToStudents }),
     });
-    showToast('Exam subject(s) added');
+    // subjects already on the schedule for this class are not added twice
+    if (data?.note) uiNotice(data.added ? `${data.added} subject${data.added === 1 ? '' : 's'} added` : 'Nothing new to add', data.note);
+    else showToast('Exam subject(s) added');
     csdCloseAddSubjects();
     csdLoadSubjects();
   } catch (err) { showToast(err.message); }
@@ -5415,7 +5194,10 @@ async function cscViewScores() {
         <td><input type="number" class="field-input" style="width:60px;" id="csc-attempted-${escapeHtml(r.studentId)}" value="${r.questionsAttempted ?? ''}" min="0"></td>
         <td>${pct != null ? pct + '%' : '—'}</td>
         <td>${escapeHtml((r.recordedAt || '').slice(0, 10)) || '—'}</td>
-        <td><button class="post-btn" style="padding:4px 10px;font-size:11px;" onclick="cscSaveScore('${r.studentId}')">Save</button></td>
+        <td>
+          <button class="post-btn" style="padding:4px 10px;font-size:11px;" onclick="cscSaveScore(${jsArg(r.studentId)})">Save</button>
+          ${r.submittedAt ? `<button class="btn-outline" style="padding:4px 10px;font-size:11px;" onclick="cscAllowRetake(${jsArg(r.studentId)})" title="Clear this student's locked attempt so they can sit this exam again">Allow Retake</button>` : ''}
+        </td>
       </tr>`;
     }).join('') : '<tr><td colspan="8" style="padding:20px;text-align:center;color:var(--text-3)">No students / match found</td></tr>';
   } catch (err) {
@@ -5436,6 +5218,76 @@ async function cscSaveScore(studentId) {
       body: JSON.stringify({ scheduleSubjectId, studentId, score, totalMarks, questionsPresented, questionsAttempted }),
     });
     showToast('Score saved');
+    cscViewScores();
+  } catch (err) { showToast(err.message); }
+}
+
+// ── CBT GRADE BOOK (read-only, auto-filled from actual submissions) ──
+async function cbtgbInit() {
+  const schedSel = document.getElementById('cbtgb-schedule');
+  try {
+    const data = await apiFetch('/api/admin/cbt/schedules');
+    const schedules = (data.schedules || []).filter(s => !s.archived);
+    schedSel.innerHTML = schedules.length
+      ? '<option value="">— Select —</option>' + schedules.map(s => `<option value="${s.id}">${escapeHtml(s.title)} (${escapeHtml(s.termLabel)}, ${escapeHtml(s.sessionLabel)})</option>`).join('')
+      : '<option value="">No CBT schedules yet</option>';
+  } catch (err) { showToast(err.message); }
+  document.getElementById('cbtgb-class').innerHTML = '<option value="">Select a schedule first</option>';
+  document.getElementById('cbtgb-table-wrap').innerHTML = '<div style="padding:20px;color:var(--text-3);">Choose a CBT schedule and class above.</div>';
+}
+
+async function cbtgbOnScheduleChange() {
+  const scheduleId = document.getElementById('cbtgb-schedule').value;
+  const classSel = document.getElementById('cbtgb-class');
+  document.getElementById('cbtgb-table-wrap').innerHTML = '<div style="padding:20px;color:var(--text-3);">Choose a class above.</div>';
+  if (!scheduleId) { classSel.innerHTML = '<option value="">Select a schedule first</option>'; return; }
+  try {
+    const data = await apiFetch(`/api/admin/cbt/schedules/${scheduleId}/subjects`);
+    const byClass = new Map();
+    (data.subjects || []).forEach(s => byClass.set(s.classCode, s.classLabel));
+    classSel.innerHTML = byClass.size
+      ? '<option value="">— Select —</option>' + Array.from(byClass, ([code, label]) => `<option value="${code}">${escapeHtml(label)}</option>`).join('')
+      : '<option value="">No classes in this schedule</option>';
+  } catch (err) { showToast(err.message); }
+}
+
+async function cbtgbLoad() {
+  const scheduleId = document.getElementById('cbtgb-schedule').value;
+  const classCode = document.getElementById('cbtgb-class').value;
+  const wrap = document.getElementById('cbtgb-table-wrap');
+  if (!scheduleId || !classCode) { wrap.innerHTML = '<div style="padding:20px;color:var(--text-3);">Choose a CBT schedule and class above.</div>'; return; }
+  wrap.innerHTML = '<div style="padding:20px;color:var(--text-3);">Loading…</div>';
+  try {
+    const data = await apiFetch(`/api/admin/cbt/gradebook?classCode=${classCode}&scheduleId=${scheduleId}`);
+    const subjects = data.subjects || [];
+    const students = data.students || [];
+    if (!subjects.length) { wrap.innerHTML = '<div style="padding:20px;color:var(--text-3);">No CBT subjects scheduled for this class in this schedule.</div>'; return; }
+    let html = `<table class="data-table" style="width:100%;"><thead><tr><th>Student</th>${subjects.map(s => `<th style="text-align:center;">${escapeHtml(s.subjectName)}</th>`).join('')}<th style="text-align:center;">Total</th><th style="text-align:center;">Average</th></tr></thead><tbody>`;
+    students.forEach(st => {
+      const scores = data.scoreMatrix[st.id] || {};
+      let total = 0, max = 0, count = 0;
+      const cells = subjects.map(s => {
+        const cell = scores[s.subjectId];
+        if (!cell) return '<td style="text-align:center;color:var(--text-3);">—</td>';
+        total += cell.score; max += cell.totalMarks; count++;
+        return `<td style="text-align:center;">${cell.score} / ${cell.totalMarks}</td>`;
+      }).join('');
+      const avg = max ? Math.round((total / max) * 100) : null;
+      html += `<tr><td>${escapeHtml(st.name)}</td>${cells}<td style="text-align:center;font-weight:700;">${count ? total : '—'}</td><td style="text-align:center;">${avg != null ? avg + '%' : '—'}</td></tr>`;
+    });
+    html += '</tbody></table>';
+    wrap.innerHTML = html;
+  } catch (err) {
+    wrap.innerHTML = `<div style="padding:20px;color:var(--red);">${escapeHtml(err.message)}</div>`;
+  }
+}
+
+async function cscAllowRetake(studentId) {
+  const scheduleSubjectId = document.getElementById('csc-subject').value;
+  if (!await uiConfirm('Clear this student\'s submitted attempt so they can sit the exam again? Their previous answers will be gone.')) return;
+  try {
+    await apiFetch(`/api/admin/cbt/schedule-subjects/${scheduleSubjectId}/students/${encodeURIComponent(studentId)}/retake`, { method: 'POST' });
+    showToast('Retake allowed — the student can start this exam again');
     cscViewScores();
   } catch (err) { showToast(err.message); }
 }
@@ -5468,41 +5320,6 @@ async function cscPreselect(row) {
 }
 
 // ── ACADEMIC TERMS TAB ──
-
-function atFilterTable(tbodyId, q) {
-  const lq = q.toLowerCase();
-  document.querySelectorAll(`#${tbodyId} tr`).forEach(tr => {
-    tr.style.display = tr.textContent.toLowerCase().includes(lq) ? '' : 'none';
-  });
-}
-
-function openCreateTermModal() { openCreateSessionModal(); }
-
-function openNewPeriodModal() {
-  const sel = document.getElementById('at-period-session');
-  if (sel && state.setup) {
-    sel.innerHTML = (state.setup.academic ? [`<option>${state.setup.academic.session_label || '2025-2026'}</option>`] : []).join('');
-  }
-  document.getElementById('at-period-modal').style.display = 'flex';
-}
-function closeNewPeriodModal() { document.getElementById('at-period-modal').style.display = 'none'; }
-function saveNewPeriod() {
-  const session = document.getElementById('at-period-session').value;
-  const term    = document.getElementById('at-period-term').value;
-  const start   = document.getElementById('at-period-start').value;
-  const end     = document.getElementById('at-period-end').value;
-  if (!session || !term || !start || !end) { showToast('All fields are required', 'warn'); return; }
-  const tbody = document.getElementById('at-calendar-tbody');
-  const rows  = tbody.querySelectorAll('tr[data-period]').length;
-  tbody.innerHTML = tbody.innerHTML.replace('<td colspan="6"', '<td colspan="6" style="display:none"');
-  const tr = document.createElement('tr');
-  tr.setAttribute('data-period','1');
-  tr.innerHTML = `<td>${rows+1}</td><td>${session}</td><td>${term}</td><td>${start}</td><td>${end}</td><td><button class="bs-preview-btn" onclick="this.closest('tr').remove();showToast('Period deleted','info')">Delete</button></td>`;
-  tbody.appendChild(tr);
-  tbody.querySelector('tr td[colspan="6"]')?.parentElement.remove();
-  closeNewPeriodModal();
-  showToast('Calendar period saved', 'success');
-}
 
 // ── ACADEMIC TERMS TAB STATE ──
 let _atSessions = [];
@@ -5570,7 +5387,7 @@ function atRenderSessions() {
   }
 
   tbody.innerHTML = slice.map((s, idx) => {
-    const [startY, endY] = (s.sessionLabel || '').split('-');
+    const [startY, endY] = (s.sessionLabel || '').split('/');
     const statusBadge = s.isActive
       ? '<span style="background:#dbeafe;color:#1d4ed8;padding:3px 12px;border-radius:20px;font-size:11px;font-weight:600;border:1px solid #bfdbfe;">Active Academic Session</span>'
       : '';
@@ -5608,6 +5425,147 @@ function atGoPage(p) {
   const totalPages = Math.max(1, Math.ceil(_atFiltered.length / perPage));
   _atPage = Math.max(1, Math.min(p, totalPages));
   atRenderSessions();
+}
+
+// ── SCHOOL CALENDAR ──
+let _calAcademicId = null;
+let _calData = { startDate: '', endDate: '', schoolDays: null, holidays: [] };
+
+async function loadCalendarTab() {
+  const active = (state.setup && state.setup.academic) || _atSessions.find(s => s.isActive);
+  if (!active) return;
+  _calAcademicId = active.id;
+  try {
+    const data = await apiFetch(`/api/admin/academic-sessions/${_calAcademicId}/holidays`);
+    _calData = data;
+    renderCalendarPanel();
+  } catch (e) {
+    showToast(e.message, true);
+  }
+}
+
+function renderCalendarPanel() {
+  document.getElementById('cal-start-date').value = _calData.startDate || '';
+  document.getElementById('cal-end-date').value = _calData.endDate || '';
+
+  const summary = document.getElementById('cal-days-summary');
+  const noDates = document.getElementById('cal-no-dates');
+  if (_calData.startDate && _calData.endDate) {
+    summary.style.display = '';
+    noDates.style.display = 'none';
+    document.getElementById('cal-days-count').textContent = _calData.schoolDays ?? '0';
+  } else {
+    summary.style.display = 'none';
+    noDates.style.display = '';
+  }
+
+  renderCalendarMonths();
+}
+
+async function saveCalendarDates() {
+  const startDate = document.getElementById('cal-start-date').value;
+  const endDate = document.getElementById('cal-end-date').value;
+  if (!startDate || !endDate) return showToast('Choose both a start and end date', true);
+  try {
+    const data = await apiFetch(`/api/admin/academic-sessions/${_calAcademicId}/dates`, {
+      method: 'PUT', body: JSON.stringify({ startDate, endDate }),
+    });
+    _calData = data;
+    renderCalendarPanel();
+    showToast('Term dates saved — Nigerian public holidays in range were added automatically');
+  } catch (e) {
+    showToast(e.message, true);
+  }
+}
+
+function renderCalendarMonths() {
+  const wrap = document.getElementById('cal-months');
+  if (!_calData.startDate || !_calData.endDate) { wrap.innerHTML = ''; return; }
+
+  const holidayMap = {};
+  (_calData.holidays || []).forEach(h => { holidayMap[h.date] = h; });
+
+  const start = new Date(_calData.startDate + 'T00:00:00Z');
+  const end = new Date(_calData.endDate + 'T00:00:00Z');
+  const dow = ['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'];
+  const monthNames = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+
+  let html = '';
+  let cursor = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth(), 1));
+  const lastMonth = new Date(Date.UTC(end.getUTCFullYear(), end.getUTCMonth(), 1));
+
+  while (cursor <= lastMonth) {
+    const year = cursor.getUTCFullYear();
+    const month = cursor.getUTCMonth();
+    const firstDow = new Date(Date.UTC(year, month, 1)).getUTCDay();
+    const daysInMonth = new Date(Date.UTC(year, month + 1, 0)).getUTCDate();
+
+    html += `<div class="cal-month"><div class="cal-month-title">${monthNames[month]} ${year}</div><div class="cal-grid">`;
+    dow.forEach(d => { html += `<div class="cal-dow">${d}</div>`; });
+    for (let i = 0; i < firstDow; i++) html += `<div class="cal-day cal-empty"></div>`;
+    for (let day = 1; day <= daysInMonth; day++) {
+      const iso = `${year}-${String(month + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+      const dayDate = new Date(Date.UTC(year, month, day));
+      const inRange = iso >= _calData.startDate && iso <= _calData.endDate;
+      const weekday = dayDate.getUTCDay();
+      const isWeekend = weekday === 0 || weekday === 6;
+      const holiday = holidayMap[iso];
+      if (!inRange) {
+        html += `<div class="cal-day cal-empty"></div>`;
+      } else if (holiday) {
+        html += `<div class="cal-day cal-holiday" title="${escapeHtml(holiday.label)} — click to remove" onclick="toggleCalendarDay(${jsArg(iso)})">${day}<span class="cal-holiday-dot"></span></div>`;
+      } else if (isWeekend) {
+        html += `<div class="cal-day cal-weekend" title="Weekend">${day}</div>`;
+      } else {
+        html += `<div class="cal-day cal-schoolday" title="School day — click to mark closed" onclick="toggleCalendarDay(${jsArg(iso)})">${day}</div>`;
+      }
+    }
+    html += `</div></div>`;
+    cursor = new Date(Date.UTC(year, month + 1, 1));
+  }
+  wrap.innerHTML = html;
+}
+
+async function toggleCalendarDay(iso) {
+  const existing = (_calData.holidays || []).find(h => h.date === iso);
+  try {
+    let data;
+    if (existing) {
+      data = await apiFetch(`/api/admin/academic-sessions/${_calAcademicId}/holidays/${existing.id}`, { method: 'DELETE' });
+    } else {
+      data = await apiFetch(`/api/admin/academic-sessions/${_calAcademicId}/holidays`, {
+        method: 'POST', body: JSON.stringify({ date: iso, label: 'Closed Day' }),
+      });
+    }
+    _calData = { ..._calData, schoolDays: data.schoolDays, holidays: data.holidays };
+    renderCalendarPanel();
+  } catch (e) {
+    showToast(e.message, true);
+  }
+}
+
+function openAddHolidayModal() {
+  document.getElementById('cal-holiday-date').value = _calData.startDate || '';
+  document.getElementById('cal-holiday-label').value = '';
+  document.getElementById('cal-holiday-modal').style.display = 'flex';
+}
+function closeAddHolidayModal() { document.getElementById('cal-holiday-modal').style.display = 'none'; }
+
+async function saveCustomHoliday() {
+  const date = document.getElementById('cal-holiday-date').value;
+  const label = document.getElementById('cal-holiday-label').value.trim() || 'Closed Day';
+  if (!date) return showToast('Choose a date', true);
+  try {
+    const data = await apiFetch(`/api/admin/academic-sessions/${_calAcademicId}/holidays`, {
+      method: 'POST', body: JSON.stringify({ date, label }),
+    });
+    _calData = { ..._calData, schoolDays: data.schoolDays, holidays: data.holidays };
+    renderCalendarPanel();
+    closeAddHolidayModal();
+    showToast('Closed day added');
+  } catch (e) {
+    showToast(e.message, true);
+  }
 }
 
 // id-in-html → meta key mapping
@@ -5683,25 +5641,26 @@ async function saveSystemSettings() {
   }
 }
 
-async function createAcademicSession() {
-  const sessionLabel = document.getElementById('ss-new-session').value.trim();
-  const termLabel = document.getElementById('ss-new-term').value.trim();
-  if (!sessionLabel || !termLabel) return showToast('Please enter both session and term labels', true);
-  try {
-    await apiFetch('/api/admin/academic-sessions', { method: 'POST', body: JSON.stringify({ sessionLabel, termLabel }) });
-    document.getElementById('ss-new-session').value = '';
-    document.getElementById('ss-new-term').value = '';
-    showToast('Session created');
-    loadAcademicTermsTab();
-  } catch (e) {
-    showToast(e.message, true);
-  }
+// Nigerian school sessions run roughly September-to-July, so the session
+// "rolls over" to a new start year from September. Generates a window wide
+// enough to always include the current session plus several years ahead,
+// recomputed live from today's date so it never needs manual upkeep.
+function rollingAcademicSessions() {
+  const now = new Date();
+  const currentStartYear = now.getMonth() >= 8 ? now.getFullYear() : now.getFullYear() - 1;
+  const sessions = [];
+  for (let y = currentStartYear - 3; y <= currentStartYear + 5; y++) sessions.push(`${y}/${y + 1}`);
+  return { sessions, currentStartYear };
 }
 
 function openCreateSessionModal() {
+  const { sessions, currentStartYear } = rollingAcademicSessions();
+  const active = _atSessions.find(s => s.isActive);
+  const defaultSession = active ? active.sessionLabel : `${currentStartYear}/${currentStartYear + 1}`;
+  const sel = document.getElementById('ss-modal-session');
+  sel.innerHTML = sessions.map(s => `<option ${s === defaultSession ? 'selected' : ''}>${s}</option>`).join('');
+  document.getElementById('ss-modal-term').value = (active && active.termLabel) || 'Term 1';
   document.getElementById('ss-modal').style.display = 'flex';
-  document.getElementById('ss-modal-session').value = '';
-  document.getElementById('ss-modal-term').value = '';
 }
 
 function closeSessionModal() {
@@ -5709,14 +5668,14 @@ function closeSessionModal() {
 }
 
 async function createSessionFromModal() {
-  const sessionLabel = document.getElementById('ss-modal-session').value.trim();
-  const termLabel = document.getElementById('ss-modal-term').value.trim();
-  if (!sessionLabel || !termLabel) return showToast('Please enter both session and term labels', true);
+  const sessionLabel = document.getElementById('ss-modal-session').value;
+  const termLabel = document.getElementById('ss-modal-term').value;
   try {
-    await apiFetch('/api/admin/academic-sessions', { method: 'POST', body: JSON.stringify({ sessionLabel, termLabel }) });
+    await apiFetch('/api/admin/academic-sessions/set-current', { method: 'POST', body: JSON.stringify({ sessionLabel, termLabel }) });
     closeSessionModal();
-    showToast('Session created');
+    showToast('Current session and term updated');
     loadAcademicTermsTab();
+    loadResultSetup();
   } catch (e) {
     showToast(e.message, true);
   }
@@ -5732,22 +5691,12 @@ async function setActiveSession(id) {
   }
 }
 
-async function deleteAcademicSession(id) {
-  if (!confirm('Delete this session? This cannot be undone.')) return;
-  try {
-    await apiFetch(`/api/admin/academic-sessions/${id}`, { method: 'DELETE' });
-    showToast('Session deleted');
-    loadAcademicTermsTab();
-  } catch (e) {
-    showToast(e.message, true);
-  }
-}
-
 async function signOut() {
   await fetch('/api/logout', { method: 'POST' }).catch(() => {});
   localStorage.removeItem('ls_user_id');
   localStorage.removeItem('ls_user_role');
-  window.location.href = 'index.html';
+  // replace: Forward after signing out can't reopen the account
+  window.location.replace('/signin');
 }
 
 /* ── CLASSES & SUBJECTS ── */
@@ -5763,9 +5712,13 @@ function switchClassesView(view, trigger) {
     btn.style.color = active ? 'var(--blue,#2563eb)' : 'var(--text-2)';
     btn.style.borderBottomColor = active ? 'var(--blue,#2563eb)' : 'transparent';
   });
-  document.getElementById('classes-view-classes').style.display = view === 'classes' ? '' : 'none';
-  document.getElementById('classes-view-categories').style.display = view === 'categories' ? '' : 'none';
+  ['classes', 'assignClassTeacher', 'assignedClassTeachers', 'categories'].forEach(name => {
+    const panel = document.getElementById('classes-view-' + name);
+    if (panel) panel.style.display = name === view ? '' : 'none';
+  });
   if (view === 'categories') renderClassCategoriesTable();
+  if (view === 'assignClassTeacher') populateClassTeacherAssignmentForm();
+  if (view === 'assignedClassTeachers') { renderClassSectionAssignments(); renderClassTeacherSubjects(); }
 }
 
 function switchSubjectsView(view, trigger) {
@@ -5775,11 +5728,13 @@ function switchSubjectsView(view, trigger) {
     btn.style.color = active ? 'var(--blue,#2563eb)' : 'var(--text-2)';
     btn.style.borderBottomColor = active ? 'var(--blue,#2563eb)' : 'transparent';
   });
-  ['classSubjects', 'subjectTeachers', 'subjectBank', 'subjectTypes'].forEach(name => {
+  ['classSubjects', 'assignSubjectTeacher', 'subjectTeachers', 'subjectBank', 'subjectTypes'].forEach(name => {
     const el = document.getElementById(`subjects-view-${name}`);
     if (el) el.style.display = name === view ? '' : 'none';
   });
+  if (view !== 'assignSubjectTeacher' && subjectTeacherEdit) cancelSubjectTeacherEdit(false);
   if (view === 'subjectTeachers') renderSubjectTeachersTable();
+  if (view === 'assignSubjectTeacher') populateSubjectAssignmentForm();
   if (view === 'subjectBank') renderSubjectBankTable();
   if (view === 'subjectTypes') renderSubjectTypesTable();
   if (view === 'classSubjects') renderClassSubjectsTable();
@@ -5831,14 +5786,66 @@ function populateClasses() {
   const armFormTeacher = document.getElementById('class-arm-form-teacher');
   if (armFormTeacher) {
     armFormTeacher.innerHTML = '<option value="">No form teacher</option>' +
-      (state.setup.teachers || []).map(t => `<option value="${escapeHtml(t.id)}">${escapeHtml(t.name)}</option>`).join('');
+      (state.setup.teachers || []).filter(t => t.teacherType === 'class_teacher').map(t => `<option value="${escapeHtml(t.id)}">${escapeHtml(t.name)}</option>`).join('');
   }
 
+  populateClassTeacherAssignmentForm();
+  renderClassSectionAssignments();
   renderClassesTable();
   renderClassArmsTable();
   renderClassCategoriesTable();
 }
 
+function populateClassTeacherAssignmentForm() {
+  const teacherSelect = document.getElementById('class-assign-teacher');
+  const classSelect = document.getElementById('class-assign-class');
+  if (teacherSelect) {
+    const selected = teacherSelect.value;
+    const assigned = new Set((state.setup.assignments || []).filter(a => a.teacherType === 'class_teacher').map(a => a.teacherId));
+    const teachers = (state.setup.teachers || []).filter(t => t.teacherType === 'class_teacher');
+    teachers.sort((a, b) => Number(assigned.has(a.id)) - Number(assigned.has(b.id)) || a.name.localeCompare(b.name));
+    teacherSelect.innerHTML = '<option value="">Select teacher...</option>' + teachers.map(t => `<option value="${escapeHtml(t.id)}">${escapeHtml(t.name)}${assigned.has(t.id) ? ' (already assigned)' : ''}</option>`).join('');
+    if (teachers.some(t => t.id === selected)) teacherSelect.value = selected;
+  }
+  if (classSelect) {
+    const selected = classSelect.value;
+    classSelect.innerHTML = '<option value="">Select class...</option>' + (state.setup.classes || []).filter(c => !c.archived).map(c => `<option value="${escapeHtml(c.code)}">${escapeHtml(c.label)}</option>`).join('');
+    if ((state.setup.classes || []).some(c => c.code === selected)) classSelect.value = selected;
+  }
+}
+function renderClassSectionAssignments() {
+  const tbody = document.getElementById('class-assigned-teachers-tbody');
+  if (!tbody) return;
+  const grouped = new Map();
+  (state.setup.assignments || []).filter(a => a.teacherType === 'class_teacher').forEach(a => {
+    if (!grouped.has(a.classCode)) grouped.set(a.classCode, { ...a });
+  });
+  const rows = [...grouped.values()].sort((a, b) => (a.classLabel || a.classCode).localeCompare(b.classLabel || b.classCode));
+  const summary = document.getElementById('class-assignment-summary');
+  if (summary) summary.textContent = `${rows.length} class${rows.length === 1 ? '' : 'es'} assigned`;
+  tbody.innerHTML = rows.length ? rows.map((a, i) => `<tr><td>${i + 1}</td><td><strong>${escapeHtml(a.classLabel || a.classCode)}</strong></td><td>${escapeHtml(a.teacherName)}<div style="font-size:10px;color:var(--text-3);">${escapeHtml(a.teacherId)}</div></td><td><button class="post-btn" style="padding:6px 10px;" onclick="editClassSectionAssignment(${jsArg(a.classCode)})">Change Teacher</button></td></tr>`).join('') : '<tr><td colspan="4" style="padding:18px;color:var(--text-3);">No class teachers assigned yet.</td></tr>';
+}
+function editClassSectionAssignment(classCode) {
+  switchClassesView('assignClassTeacher', document.querySelector('#tab-classes .academics-subtab[data-view="assignClassTeacher"]'));
+  const classSelect = document.getElementById('class-assign-class');
+  if (classSelect) classSelect.value = classCode;
+  document.getElementById('class-assign-teacher')?.focus();
+}
+async function saveClassSectionAssignment() {
+  const teacherId = document.getElementById('class-assign-teacher')?.value || '';
+  const classCode = document.getElementById('class-assign-class')?.value || '';
+  if (!teacherId || !classCode) return showToast('Choose a class teacher and class');
+  try {
+    const data = await apiFetch('/api/admin/class-teacher-assignments', { method: 'POST', body: JSON.stringify({ teacherId, classCode }) });
+    state.setup = data.setup;
+    populateStaff();
+    populateAdminControls();
+    populateClasses();
+    document.getElementById('class-assign-teacher').value = '';
+    document.getElementById('class-assign-class').value = '';
+    showToast('Class teacher assigned');
+  } catch (err) { showToast(err.message); }
+}
 function renderClassesTable() {
   const tbody = document.getElementById('classes-tbody');
   if (!tbody) return;
@@ -5861,9 +5868,9 @@ function renderClassesTable() {
       <td><strong>${escapeHtml(cls.label)}</strong>${cls.category ? `<div style="font-size:10px;color:var(--text-3);">(${escapeHtml(cls.category)})</div>` : ''}${cls.archived ? '<span style="margin-left:6px;background:var(--black-3);color:var(--text-2);border-radius:10px;padding:1px 8px;font-size:10px;font-weight:700;">Archived</span>' : ''}</td>
       <td>${cls.studentCount || 0}</td>
       <td>
-        <button class="post-btn" style="padding:6px 10px;" onclick="editClass('${escapeHtml(cls.code)}')">Edit</button>
-        <button class="ann-del" style="margin-left:6px;" onclick="archiveClass('${escapeHtml(cls.code)}', ${cls.archived ? 'true' : 'false'})">${cls.archived ? 'Unarchive' : 'Archive'}</button>
-        <button class="ann-del" style="color:var(--red);margin-left:6px;" onclick="deleteClass('${escapeHtml(cls.code)}')">Delete</button>
+        <button class="post-btn" style="padding:6px 10px;" onclick="editClass(${jsArg(cls.code)})">Edit</button>
+        <button class="ann-del" style="margin-left:6px;" onclick="archiveClass(${jsArg(cls.code)}, ${cls.archived ? 'true' : 'false'})">${cls.archived ? 'Unarchive' : 'Archive'}</button>
+        <button class="ann-del" style="color:var(--red);margin-left:6px;" onclick="deleteClass(${jsArg(cls.code)})">Delete</button>
       </td>
     </tr>`).join('');
 }
@@ -5912,7 +5919,7 @@ function renderClassCategoriesTable() {
       <td>${i + 1}</td>
       <td>${escapeHtml(name)}</td>
       <td>${count}</td>
-      <td><button class="ann-del" style="color:var(--red);" onclick="deleteClassCategory('${escapeHtml(name)}')">Delete</button></td>
+      <td><button class="ann-del" style="color:var(--red);" onclick="deleteClassCategory(${jsArg(name)})">Delete</button></td>
     </tr>`;
   }).join('');
 }
@@ -5968,7 +5975,7 @@ async function saveClass() {
 async function deleteClass(code) {
   const cls = (state.setup.classes || []).find(item => item.code === code);
   if (!cls) return;
-  if (!confirm(`Delete class "${cls.label}"? This cannot be undone.`)) return;
+  if (!await uiConfirm(`Delete class "${cls.label}"? This cannot be undone.`)) return;
   try {
     const data = await apiFetch(`/api/admin/classes/${encodeURIComponent(code)}`, { method: 'DELETE' });
     state.setup = data.setup;
@@ -5987,7 +5994,7 @@ async function archiveClass(code, currentlyArchived) {
   const warning = currentlyArchived
     ? `Unarchive "${cls.label}"? It will reappear in class pickers for new enrollment, promotion, and scheduling.`
     : `Archive "${cls.label}"? It will be hidden from pickers used for new enrollment, promotion, and scheduling, but existing students, results, and records linked to it stay fully intact and visible everywhere else.`;
-  if (!confirm(warning)) return;
+  if (!await uiConfirm(warning)) return;
   try {
     const data = await apiFetch(`/api/admin/classes/${encodeURIComponent(code)}/archive`, { method: 'PUT' });
     state.setup = data.setup;
@@ -6043,7 +6050,7 @@ async function saveClassArm() {
 }
 
 async function deleteClassArm(id) {
-  if (!confirm('Delete this class arm?')) return;
+  if (!await uiConfirm('Delete this class arm?')) return;
   try {
     const data = await apiFetch(`/api/admin/class-arms/${id}`, { method: 'DELETE' });
     state.setup = data.setup;
@@ -6070,7 +6077,7 @@ async function saveClassCategory() {
 }
 
 async function deleteClassCategory(name) {
-  if (!confirm(`Delete category "${name}"?`)) return;
+  if (!await uiConfirm(`Delete category "${name}"?`)) return;
   try {
     const data = await apiFetch(`/api/admin/class-categories/${encodeURIComponent(name)}`, { method: 'DELETE' });
     state.setup = data.setup;
@@ -6088,7 +6095,7 @@ function populateSubjects() {
   const classes = state.setup.classes || [];
   const subjects = state.setup.subjects || [];
   const subjectTypes = state.setup.subjectTypes || [];
-  const teachers = state.setup.teachers || [];
+  populateSubjectAssignmentForm();
 
   const csFilterClass = document.getElementById('cs-filter-class');
   if (csFilterClass) {
@@ -6109,16 +6116,6 @@ function populateSubjects() {
     csmClass.innerHTML = '<option value="">Select Class</option>' +
       classes.map(cls => `<option value="${escapeHtml(cls.code)}">${escapeHtml(cls.label)}</option>`).join('');
   }
-  const csmTeacher = document.getElementById('csm-teacher-in-charge');
-  if (csmTeacher) {
-    csmTeacher.innerHTML = '<option value="">No teacher assigned</option>' +
-      teachers.map(t => `<option value="${escapeHtml(t.id)}">${escapeHtml(t.name)}</option>`).join('');
-  }
-  const csmAssisting = document.getElementById('csm-assisting-teachers');
-  if (csmAssisting) {
-    csmAssisting.innerHTML = teachers.map(t => `<option value="${escapeHtml(t.id)}">${escapeHtml(t.name)}</option>`).join('');
-  }
-
   const subjectFormType = document.getElementById('subject-form-type');
   if (subjectFormType) {
     subjectFormType.innerHTML = '<option value="">Select Type</option>' +
@@ -6131,6 +6128,107 @@ function populateSubjects() {
   renderSubjectTypesTable();
 }
 
+function populateSubjectAssignmentForm() {
+  const teacherSelect = document.getElementById('st-assign-teacher');
+  const subjectSelect = document.getElementById('st-assign-subject');
+  if (!subjectSelect || !teacherSelect || !state.setup) return;
+  const selectedTeacher = teacherSelect.value;
+  teacherSelect.innerHTML = '<option value="">Select teacher...</option>' +
+    (state.setup.teachers || []).filter(teacher => teacher.teacherType === 'subject_teacher').map(teacher =>
+      `<option value="${escapeHtml(teacher.id)}">${escapeHtml(teacher.name)} (${escapeHtml(teacher.id)})</option>`
+    ).join('');
+  if ([...teacherSelect.options].some(option => option.value === selectedTeacher)) teacherSelect.value = selectedTeacher;
+  const selectedSubject = subjectSelect.value;
+  subjectSelect.innerHTML = '<option value="">Select subject...</option>' +
+    subjectTeacherSubjects().map(subject => `<option value="${subject.id}">${escapeHtml(subject.name)}</option>`).join('');
+  if ([...subjectSelect.options].some(option => option.value === selectedSubject)) subjectSelect.value = selectedSubject;
+  renderSubjectClassChoices('st-assign-subject', 'st-assign-classes');
+}
+
+// The assignment being edited from the Subject Teachers list: { teacherId, subjectId, classCodes }
+let subjectTeacherEdit = null;
+
+function editSubjectTeacherAssignment(teacherId, subjectId) {
+  const classCodes = subjectTeacherRows().filter(row => row.teacherId === teacherId && Number(row.subjectId) === Number(subjectId)).map(row => row.classCode);
+  subjectTeacherEdit = { teacherId, subjectId: Number(subjectId), classCodes };
+  switchSubjectsView('assignSubjectTeacher', document.querySelector('.academics-subtab[data-view=assignSubjectTeacher]'));
+  document.getElementById('st-assign-teacher').value = teacherId;
+  const subjectSelect = document.getElementById('st-assign-subject');
+  subjectSelect.value = String(subjectId);
+  subjectSelect.disabled = true;
+  renderSubjectClassChoices('st-assign-subject', 'st-assign-classes');
+  document.querySelectorAll('#st-assign-classes .subject-class-one').forEach(input => { input.checked = classCodes.includes(input.value); });
+  syncAllSubjectClasses('st-assign-classes');
+  document.getElementById('st-assign-title').textContent = 'Edit Subject Teacher';
+  document.getElementById('st-assign-save').textContent = 'Save Changes';
+  document.getElementById('st-assign-cancel').style.display = '';
+}
+
+function cancelSubjectTeacherEdit(showList = true) {
+  subjectTeacherEdit = null;
+  document.getElementById('st-assign-subject').disabled = false;
+  document.getElementById('st-assign-title').textContent = 'Assign a Teacher to a Subject';
+  document.getElementById('st-assign-save').textContent = 'Assign Subject';
+  document.getElementById('st-assign-cancel').style.display = 'none';
+  if (showList) switchSubjectsView('subjectTeachers', document.querySelector('.academics-subtab[data-view=subjectTeachers]'));
+}
+
+async function saveSubjectTeacherAssignment() {
+  const subjectId = Number(document.getElementById('st-assign-subject')?.value || 0);
+  const teacherId = document.getElementById('st-assign-teacher')?.value || '';
+  if (!subjectId || !teacherId) return showToast('Choose a subject and Subject Teacher');
+  const classCodes = chosenSubjectClasses('st-assign-classes');
+  if (!classCodes.length) return showToast(subjectTeacherEdit ? 'Tick at least one class, or use Remove on the Subject Teachers list' : 'Tick at least one class');
+
+  try {
+    const data = await apiFetch('/api/admin/subject-teacher-assignments', {
+      method: 'POST',
+      body: JSON.stringify({ subjectId, teacherId, classCodes }),
+    });
+    state.setup = data.setup;
+    // editing: the classes unticked come off the teacher who had them (a new teacher took over the ticked ones)
+    const notes = [];
+    if (subjectTeacherEdit) {
+      for (const classCode of subjectTeacherEdit.classCodes.filter(code => !classCodes.includes(code))) {
+        try {
+          const removed = await apiFetch(`/api/admin/subject-teacher-assignments?teacherId=${encodeURIComponent(subjectTeacherEdit.teacherId)}&subjectId=${encodeURIComponent(subjectId)}&classCode=${encodeURIComponent(classCode)}`, { method: 'DELETE' });
+          state.setup = removed.setup;
+        } catch (err) {
+          notes.push(`${classLabelFor(classCode)}: ${err.message}`);
+        }
+      }
+    }
+    const editing = !!subjectTeacherEdit;
+    if (editing) cancelSubjectTeacherEdit();
+    populateSubjects();
+    renderClassSubjectsTable();
+    renderSubjectTeachersTable();
+    if (notes.length) showToast(`Saved, but some classes could not be removed. ${notes.join(' ')}`, 'warn');
+    else showToast(editing ? 'Subject Teacher changes saved' : `Subject Teacher assigned for ${data.classesAssigned} class${data.classesAssigned === 1 ? '' : 'es'}`);
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+async function removeSubjectTeacherAssignment(teacherId, subjectId) {
+  const rows = subjectTeacherRows().filter(row => row.teacherId === teacherId && Number(row.subjectId) === Number(subjectId));
+  if (!rows.length) return;
+  if (!await uiConfirm(`Remove ${rows[0].teacherName} from ${rows[0].subjectName} in ${rows.map(row => row.classLabel).join(', ')}?`, { confirmLabel: 'Remove' })) return;
+  try {
+    const data = await apiFetch(`/api/admin/subject-teacher-assignments?teacherId=${encodeURIComponent(teacherId)}&subjectId=${encodeURIComponent(subjectId)}&classCode=`, { method: 'DELETE' });
+    state.setup = data.setup;
+    populateSubjects();
+    renderClassSubjectsTable();
+    renderSubjectTeachersTable();
+    showToast('Subject Teacher removed');
+  } catch (err) {
+    showToast(err.message, 'warn');
+  }
+}
+
+const classLabelFor = code => (state.setup.classes || []).find(c => c.code === code)?.label || code;
+const subjectTeacherRows = () => (state.setup.assignments || []).filter(row => row.teacherType === 'subject_teacher' && !classTeacherHandles(row.classCode, row.subjectId));
+
 function renderClassSubjectsTable() {
   const tbody = document.getElementById('class-subjects-tbody');
   if (!tbody) return;
@@ -6140,8 +6238,9 @@ function renderClassSubjectsTable() {
   const search = (document.getElementById('cs-search')?.value || '').toLowerCase();
   const rows = (state.setup.classSubjects || []).filter(row => {
     if (classFilter && row.classCode !== classFilter) return false;
-    if (armFilter && String(row.classArmId || '') !== armFilter) return false;
-    if (termFilter && row.term !== termFilter) return false;
+    // a subject for all arms belongs to every arm; one for no particular term, to every term
+    if (armFilter && row.classArmId && String(row.classArmId) !== armFilter) return false;
+    if (termFilter && row.term && row.term !== termFilter) return false;
     if (search && !`${row.subjectName} ${row.subjectCode || ''} ${row.classLabel}`.toLowerCase().includes(search)) return false;
     return true;
   });
@@ -6159,8 +6258,8 @@ function renderClassSubjectsTable() {
       <td>${escapeHtml(row.term || '-')}</td>
       <td>${row.passMark ?? '-'} / ${row.fullMark ?? '-'}</td>
       <td>${escapeHtml(row.attributes || '-')}</td>
-      <td>${row.teacherInChargeName ? escapeHtml(row.teacherInChargeName) : '-'}</td>
-      <td>${row.assistingTeacherNames ? escapeHtml(row.assistingTeacherNames) : '-'}</td>
+      <td>${escapeHtml((state.setup.assignments || []).find(item => item.teacherType === 'subject_teacher' && item.classCode === row.classCode && Number(item.subjectId) === Number(row.subjectId))?.teacherName || '-')}</td>
+      <td>-</td>
       <td>
         <button class="post-btn" style="padding:6px 10px;" onclick="editClassSubject(${row.id})">Edit</button>
         <button class="ann-del" style="color:var(--red);margin-left:6px;" onclick="deleteClassSubject(${row.id})">Delete</button>
@@ -6172,28 +6271,31 @@ function renderSubjectTeachersTable() {
   const tbody = document.getElementById('subject-teachers-tbody');
   if (!tbody) return;
   const search = (document.getElementById('st-search')?.value || '').toLowerCase();
-  const rows = [];
-  (state.setup.classSubjects || []).forEach(row => {
-    if (row.teacherInChargeId) {
-      rows.push({ teacherName: row.teacherInChargeName, role: 'Teacher in Charge', subjectName: row.subjectName, classLabel: row.classLabel, classArmName: row.classArmName });
-    }
-    (row.assistingTeacherNames || '').split(',').map(s => s.trim()).filter(Boolean).forEach(name => {
-      rows.push({ teacherName: name, role: 'Assisting Teacher', subjectName: row.subjectName, classLabel: row.classLabel, classArmName: row.classArmName });
-    });
+  // one row per teacher and subject, with every class they take it in
+  const groups = new Map();
+  subjectTeacherRows().forEach(row => {
+    const key = `${row.teacherId}|${row.subjectId}`;
+    if (!groups.has(key)) groups.set(key, { ...row, classLabels: [] });
+    if (!groups.get(key).classLabels.includes(row.classLabel)) groups.get(key).classLabels.push(row.classLabel);
   });
-  const filtered = rows.filter(row => !search || `${row.teacherName} ${row.subjectName} ${row.classLabel}`.toLowerCase().includes(search));
+  const filtered = [...groups.values()].filter(row =>
+    !search || `${row.teacherName} ${row.teacherId} ${row.subjectName} ${row.classLabels.join(' ')}`.toLowerCase().includes(search));
   if (!filtered.length) {
-    tbody.innerHTML = '<tr><td colspan="6" style="padding:18px;color:var(--text-3);">No subject teachers assigned yet. Use "Add Subject" under Class Subjects to assign one.</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="7" style="padding:18px;color:var(--text-3);">No Subject Teachers assigned yet. Use the Assign Teacher tab to assign a subject across levels.</td></tr>';
     return;
   }
   tbody.innerHTML = filtered.map((row, i) => `
     <tr>
       <td>${i + 1}</td>
-      <td><strong>${escapeHtml(row.teacherName)}</strong></td>
-      <td>${escapeHtml(row.role)}</td>
+      <td><strong>${escapeHtml(row.teacherName)}</strong><div style="font-size:10px;color:var(--text-3);">${escapeHtml(row.teacherId)}</div></td>
+      <td>Subject Teacher</td>
       <td>${escapeHtml(row.subjectName)}</td>
-      <td>${escapeHtml(row.classLabel)}</td>
-      <td>${row.classArmName ? escapeHtml(row.classArmName) : 'All'}</td>
+      <td>${row.classLabels.map(escapeHtml).join(', ')}</td>
+      <td>All arms</td>
+      <td style="white-space:nowrap;">
+        <button class="post-btn" style="padding:6px 10px;" onclick="editSubjectTeacherAssignment(${jsArg(row.teacherId)}, ${Number(row.subjectId)})">Edit</button>
+        <button class="ann-del" style="color:var(--red);margin-left:6px;" onclick="removeSubjectTeacherAssignment(${jsArg(row.teacherId)}, ${Number(row.subjectId)})">Remove</button>
+      </td>
     </tr>`).join('');
 }
 
@@ -6235,7 +6337,7 @@ function renderSubjectTypesTable() {
       <td>${i + 1}</td>
       <td>${escapeHtml(name)}</td>
       <td>${count}</td>
-      <td><button class="ann-del" style="color:var(--red);" onclick="deleteSubjectType('${escapeHtml(name)}')">Delete</button></td>
+      <td><button class="ann-del" style="color:var(--red);" onclick="deleteSubjectType(${jsArg(name)})">Delete</button></td>
     </tr>`;
   }).join('');
 }
@@ -6283,10 +6385,29 @@ async function saveSubject() {
   }
 }
 
-async function deleteSubject(id) {
-  if (!confirm('Delete this subject from the subject bank?')) return;
+// "12 CBT questions and 40 student scores" for the delete warnings
+function subjectUsageText({ questions, scores }) {
+  const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+  return [questions && plural(questions, 'CBT question'), scores && plural(scores, 'student score')].filter(Boolean).join(' and ');
+}
+
+// Deletes, but first asks again when the subject has questions or scores saved
+async function deleteWithUsageCheck(url, confirmText) {
   try {
-    const data = await apiFetch(`/api/admin/subjects/${id}`, { method: 'DELETE' });
+    return await apiFetch(url, { method: 'DELETE' });
+  } catch (err) {
+    if (!err.data?.needsConfirm) throw err;
+    if (!await uiConfirm(confirmText(subjectUsageText(err.data)), { title: 'Please note', confirmLabel: 'Delete anyway', danger: true })) return null;
+    return apiFetch(`${url}?force=1`, { method: 'DELETE' });
+  }
+}
+
+async function deleteSubject(id) {
+  if (!await uiConfirm('Delete this subject from the subject bank?')) return;
+  try {
+    const data = await deleteWithUsageCheck(`/api/admin/subjects/${id}`, usage =>
+      `This subject has ${usage} attached. Deleting it will permanently delete them too. Do you want to delete it anyway?`);
+    if (!data) return;
     state.setup = data.setup;
     populateSubjects();
     showToast('Subject deleted');
@@ -6311,7 +6432,7 @@ async function saveSubjectType() {
 }
 
 async function deleteSubjectType(name) {
-  if (!confirm(`Delete subject type "${name}"?`)) return;
+  if (!await uiConfirm(`Delete subject type "${name}"?`)) return;
   try {
     const data = await apiFetch(`/api/admin/subject-types/${encodeURIComponent(name)}`, { method: 'DELETE' });
     state.setup = data.setup;
@@ -6334,8 +6455,6 @@ function openClassSubjectModal() {
   document.getElementById('csm-pass-mark').value = '';
   document.getElementById('csm-full-mark').value = '';
   document.getElementById('csm-attributes').value = '';
-  document.getElementById('csm-teacher-in-charge').value = '';
-  Array.from(document.getElementById('csm-assisting-teachers').options).forEach(opt => { opt.selected = false; });
   document.getElementById('class-subject-modal').style.display = 'flex';
 }
 
@@ -6352,11 +6471,6 @@ function editClassSubject(id) {
   document.getElementById('csm-pass-mark').value = row.passMark ?? '';
   document.getElementById('csm-full-mark').value = row.fullMark ?? '';
   document.getElementById('csm-attributes').value = row.attributes || '';
-  document.getElementById('csm-teacher-in-charge').value = row.teacherInChargeId || '';
-  const assistingIds = (row.assistingTeacherIds || '').split(',').filter(Boolean);
-  Array.from(document.getElementById('csm-assisting-teachers').options).forEach(opt => {
-    opt.selected = assistingIds.includes(opt.value);
-  });
   document.getElementById('class-subject-modal').style.display = 'flex';
 }
 
@@ -6376,8 +6490,6 @@ async function saveClassSubject() {
     passMark: document.getElementById('csm-pass-mark').value,
     fullMark: document.getElementById('csm-full-mark').value,
     attributes: document.getElementById('csm-attributes').value,
-    teacherInChargeId: document.getElementById('csm-teacher-in-charge').value,
-    assistingTeacherIds: Array.from(document.getElementById('csm-assisting-teachers').selectedOptions).map(opt => opt.value),
   };
   try {
     const url = state.editingClassSubjectId ? `/api/admin/class-subjects/${state.editingClassSubjectId}` : '/api/admin/class-subjects';
@@ -6392,9 +6504,11 @@ async function saveClassSubject() {
 }
 
 async function deleteClassSubject(id) {
-  if (!confirm('Remove this subject from the class?')) return;
+  if (!await uiConfirm('Remove this subject from the class?')) return;
   try {
-    const data = await apiFetch(`/api/admin/class-subjects/${id}`, { method: 'DELETE' });
+    const data = await deleteWithUsageCheck(`/api/admin/class-subjects/${id}`, usage =>
+      `This subject has ${usage} attached in this class. They stay saved, but the subject will no longer be on the class's list. Do you want to remove it anyway?`);
+    if (!data) return;
     state.setup = data.setup;
     populateSubjects();
     showToast('Class subject removed');
@@ -6503,10 +6617,10 @@ function sdInit() {
   const sessSel  = document.getElementById('sd-session');
   if (!classSel) return;
   classSel.innerHTML = '<option value="">— Select Class —</option>' +
-    (state.setup.classes||[]).map(c=>`<option value="${c.code}">${c.label}</option>`).join('');
+    (state.setup.classes||[]).map(c=>`<option value="${escapeHtml(c.code)}">${escapeHtml(c.label)}</option>`).join('');
   const academic = state.setup.academic;
   sessSel.innerHTML = academic
-    ? `<option value="${academic.session_label||'2025-2026'}">${academic.session_label||'2025-2026'}</option>`
+    ? `<option value="${escapeHtml(academic.sessionLabel)}">${escapeHtml(academic.sessionLabel)}</option>`
     : '<option value="">No active session</option>';
   const exams = [...new Set((state.setup.resultBatches||[]).map(b=>b.examType))].filter(Boolean);
   examSel.innerHTML = '<option value="">— Select Exam —</option>' +
@@ -6665,13 +6779,13 @@ async function cbLoadComments() {
       <td>${i+1}</td>
       <td style="max-width:480px;word-break:break-word">${escapeHtml(c.text)}</td>
       <td class="cb-score-range">${c.min} -to- ${c.max}</td>
-      <td style="white-space:nowrap;"><button class="bs-preview-btn" onclick="cbEditComment(${i})">&#x270E; Edit</button> <button class="bs-preview-btn" onclick="cbDeleteComment(${i})">&#x1F5D1; Delete</button></td>
+      <td style="white-space:nowrap;"><button class="bs-preview-btn" onclick="cbEditComment(${i})">&#x270E; Edit</button> <button class="bs-preview-btn" onclick="cbDeleteComment(${i})">Delete</button></td>
     </tr>`).join('');
 }
 
 async function cbDeleteComment(i) {
   const c = _cbComments[i];
-  if (!c || !confirm('Delete this comment?')) return;
+  if (!c || !await uiConfirm('Delete this comment?')) return;
   try {
     await apiFetch(`/api/admin/comment-bank/${c.id}`, { method: 'DELETE' });
     await cbLoadComments();
@@ -6730,13 +6844,7 @@ async function saveCbComment() {
   }
 }
 
-// ── FEES / BURSARY (Finance MVP) ─────────────────────────────────────────────
-// Backs Invoice List, Class Invoice History, Family Fees History, Review
-// Payment Proofs, Verify Payment Status, Successful Payments, All Payment
-// Attempts, and Fees Debtors. All of it talks to the /api/admin/fees/* routes
-// added in server.js. Kept as one self-contained section (own state, own
-// helpers) so it doesn't need to touch any of the result/academics code above.
-
+// ── Fee helpers shared by other screens (Student Profile, dashboard, reports) ──
 let _feesTermsCache = null;
 async function feesTermsList() {
   if (_feesTermsCache) return _feesTermsCache;
@@ -6747,36 +6855,6 @@ async function feesTermsList() {
     _feesTermsCache = [];
   }
   return _feesTermsCache;
-}
-
-async function populateFeeTermSelect(selectId) {
-  const select = document.getElementById(selectId);
-  if (!select) return;
-  const previous = select.value;
-  const placeholder = select.querySelector('option[value=""]')?.outerHTML || '<option value="">All Terms</option>';
-  const terms = await feesTermsList();
-  select.innerHTML = placeholder + terms.map(t =>
-    `<option value="${t.id}">${escapeHtml(t.sessionLabel)} - ${escapeHtml(t.termLabel)}${t.isActive ? ' (Active)' : ''}</option>`
-  ).join('');
-  if (terms.some(t => String(t.id) === previous)) select.value = previous;
-}
-
-function populateFeeClassSelect(selectId) {
-  const select = document.getElementById(selectId);
-  if (!select) return;
-  const previous = select.value;
-  const placeholder = select.querySelector('option[value=""]')?.outerHTML || '<option value="">All Classes</option>';
-  const classes = state.setup.classes || [];
-  select.innerHTML = placeholder + classes.map(c => `<option value="${escapeHtml(c.code)}">${escapeHtml(c.label)}</option>`).join('');
-  if (classes.some(c => c.code === previous)) select.value = previous;
-}
-
-function populateFeeStudentSelect(selectId) {
-  const select = document.getElementById(selectId);
-  if (!select) return;
-  const students = [...(state.setup.students || [])].sort((a, b) => a.name.localeCompare(b.name));
-  select.innerHTML = '<option value="">Select Student</option>' +
-    students.map(s => `<option value="${escapeHtml(s.id)}">${escapeHtml(s.name)} (${escapeHtml(s.id)}) - ${escapeHtml(s.classCode)}</option>`).join('');
 }
 
 function exportTableToCsv(tableSelector, filename) {
@@ -6835,1114 +6913,10 @@ function paymentStatusBadge(status) {
   return `<span style="font-size:10px;font-weight:700;padding:3px 9px;border-radius:20px;background:${bg};color:${color};white-space:nowrap;">${label}</span>`;
 }
 
-// ── New Invoice modal ──
-function openNewInvoiceModal() {
-  populateFeeStudentSelect('ni-student');
-  populateFeeClassSelect('ni-class');
-  document.getElementById('ni-mode').value = 'student';
-  document.getElementById('ni-description').value = '';
-  document.getElementById('ni-amount').value = '';
-  document.getElementById('ni-due-date').value = '';
-  niToggleMode();
-  document.getElementById('new-invoice-modal').style.display = 'flex';
-}
-function closeNewInvoiceModal() {
-  document.getElementById('new-invoice-modal').style.display = 'none';
-}
-function niToggleMode() {
-  const mode = document.getElementById('ni-mode').value;
-  document.getElementById('ni-student-wrap').style.display = mode === 'student' ? '' : 'none';
-  document.getElementById('ni-class-wrap').style.display = mode === 'class' ? '' : 'none';
-}
-async function submitNewInvoice() {
-  const mode = document.getElementById('ni-mode').value;
-  const feeType = document.getElementById('ni-fee-type').value;
-  const description = document.getElementById('ni-description').value.trim();
-  const amount = document.getElementById('ni-amount').value;
-  const dueDate = document.getElementById('ni-due-date').value;
-  const body = { feeType, description, amount, dueDate };
-  if (mode === 'student') {
-    const studentId = document.getElementById('ni-student').value;
-    if (!studentId) return showToast('Select a student');
-    body.studentId = studentId;
-  } else {
-    const classCode = document.getElementById('ni-class').value;
-    if (!classCode) return showToast('Select a class');
-    body.classCode = classCode;
-  }
-  try {
-    const data = await apiFetch('/api/admin/fees/invoices', { method: 'POST', body: JSON.stringify(body) });
-    showToast(`Created ${data.count} invoice${data.count === 1 ? '' : 's'}`);
-    closeNewInvoiceModal();
-    if (document.getElementById('tab-invoiceList')?.classList.contains('active')) ilViewList();
-  } catch (e) {
-    showToast(e.message);
-  }
-}
-
-// ── Record Payment modal (opened from any invoice row) ──
-let _rpInvoiceId = null;
-let _rpOnDone = null;
-function openRecordPaymentModal(invoiceId, label, onDone) {
-  _rpInvoiceId = invoiceId;
-  _rpOnDone = onDone || null;
-  document.getElementById('rp-invoice-label').textContent = label || '';
-  document.getElementById('rp-amount').value = '';
-  document.getElementById('rp-reference').value = '';
-  document.getElementById('rp-note').value = '';
-  document.getElementById('record-payment-modal').style.display = 'flex';
-}
-function closeRecordPaymentModal() {
-  document.getElementById('record-payment-modal').style.display = 'none';
-}
-async function submitRecordPayment() {
-  const amount = document.getElementById('rp-amount').value;
-  const method = document.getElementById('rp-method').value;
-  const reference = document.getElementById('rp-reference').value.trim();
-  const note = document.getElementById('rp-note').value.trim();
-  if (!_rpInvoiceId) return;
-  try {
-    await apiFetch(`/api/admin/fees/invoices/${_rpInvoiceId}/payments`, {
-      method: 'POST',
-      body: JSON.stringify({ amount, method, reference, note, status: 'successful' }),
-    });
-    showToast('Payment recorded');
-    closeRecordPaymentModal();
-    if (typeof _rpOnDone === 'function') _rpOnDone();
-  } catch (e) {
-    showToast(e.message);
-  }
-}
-
-// ── Fee History modal (a student's, or a whole family's, invoices/payments) ──
-async function openFeeHistoryModal(query) {
-  const modal = document.getElementById('fee-history-modal');
-  const body = document.getElementById('fh-body');
-  document.getElementById('fh-title').textContent = 'Fee History';
-  body.innerHTML = '<div style="text-align:center;padding:30px;color:var(--text-3);">Loading...</div>';
-  modal.style.display = 'flex';
-  try {
-    const qs = query.studentId ? `studentId=${encodeURIComponent(query.studentId)}` : `parentEmail=${encodeURIComponent(query.parentEmail)}`;
-    const data = await apiFetch(`/api/admin/fees/history?${qs}`);
-    const students = data.students || [];
-    document.getElementById('fh-title').textContent = students.length === 1 ? `${students[0].name} - Fee History` : `Family Fee History (${students.length} students)`;
-    body.innerHTML = `
-      <div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:16px;">
-        <div style="flex:1;min-width:110px;border:1px solid var(--border);border-radius:var(--radius-sm);padding:8px 12px;"><div style="font-size:15px;font-weight:800;">${fmtNaira(data.totals.invoiced)}</div><div style="font-size:10px;color:var(--text-3);">Invoiced</div></div>
-        <div style="flex:1;min-width:110px;border:1px solid var(--border);border-radius:var(--radius-sm);padding:8px 12px;"><div style="font-size:15px;font-weight:800;color:var(--green);">${fmtNaira(data.totals.paid)}</div><div style="font-size:10px;color:var(--text-3);">Paid</div></div>
-        <div style="flex:1;min-width:110px;border:1px solid var(--border);border-radius:var(--radius-sm);padding:8px 12px;"><div style="font-size:15px;font-weight:800;color:${data.totals.balance > 0 ? 'var(--red)' : 'var(--green)'};">${fmtNaira(data.totals.balance)}</div><div style="font-size:10px;color:var(--text-3);">Balance</div></div>
-      </div>
-      ${students.map(s => `
-        <div style="margin-bottom:18px;">
-          <div style="font-size:12px;font-weight:700;color:var(--text-1);margin-bottom:8px;">${escapeHtml(s.name)} <span style="color:var(--text-3);font-weight:400;">(${escapeHtml(s.id)} - ${escapeHtml(s.classCode)})</span></div>
-          <div style="overflow-x:auto;">
-            <table class="data-table" style="width:100%;">
-              <thead><tr><th>Fee Type</th><th>Amount</th><th>Paid</th><th>Balance</th><th>Due</th><th>Status</th><th></th></tr></thead>
-              <tbody>
-                ${s.invoices.length ? s.invoices.map(inv => `
-                  <tr>
-                    <td>${escapeHtml(inv.feeType)}${inv.description ? `<br><span style="color:var(--text-3);font-size:11px;">${escapeHtml(inv.description)}</span>` : ''}</td>
-                    <td>${fmtNaira(inv.amount)}</td>
-                    <td>${fmtNaira(inv.paid)}</td>
-                    <td>${fmtNaira(inv.balance)}</td>
-                    <td>${feeFmtDate(inv.dueDate)}</td>
-                    <td>${invoiceStatusBadge(inv)}</td>
-                    <td>${inv.balance > 0 ? `<button class="bs-export-btn" style="position:static;" onclick="openRecordPaymentModal(${inv.id}, '${escapeHtml(s.name)} — ${escapeHtml(inv.feeType)} (Balance: ${fmtNaira(inv.balance)})', () => openFeeHistoryModal(${query.studentId ? `{studentId:'${query.studentId}'}` : `{parentEmail:'${query.parentEmail}'}`}))">Record Payment</button>` : ''}</td>
-                  </tr>`).join('') : `<tr><td colspan="7" style="padding:14px;text-align:center;color:var(--text-3);">No invoices yet</td></tr>`}
-              </tbody>
-            </table>
-          </div>
-        </div>`).join('')}
-    `;
-  } catch (e) {
-    body.innerHTML = `<div style="text-align:center;padding:30px;color:var(--text-3);">${escapeHtml(e.message)}</div>`;
-  }
-}
-function closeFeeHistoryModal() {
-  document.getElementById('fee-history-modal').style.display = 'none';
-}
-
-// ── Invoice List ──
-let _ilData = [];
-async function ilInit() {
-  populateFeeClassSelect('il-class');
-  await populateFeeTermSelect('il-term');
-}
-async function ilViewList() {
-  const classCode = document.getElementById('il-class').value;
-  const academicId = document.getElementById('il-term').value;
-  const status = document.getElementById('il-status').value;
-  const params = new URLSearchParams();
-  if (classCode) params.set('classCode', classCode);
-  if (academicId) params.set('academicId', academicId);
-  if (status) params.set('status', status);
-  try {
-    const data = await apiFetch(`/api/admin/fees/invoices?${params.toString()}`);
-    _ilData = data.invoices || [];
-    ilRenderTable();
-  } catch (e) {
-    showToast(e.message);
-  }
-}
-function ilRenderTable() {
-  const q = (document.getElementById('il-search').value || '').toLowerCase();
-  const rows = _ilData.filter(inv => !q ||
-    inv.studentName.toLowerCase().includes(q) ||
-    inv.studentId.toLowerCase().includes(q) ||
-    (inv.feeType || '').toLowerCase().includes(q));
-  const tbody = document.getElementById('il-tbody');
-  tbody.innerHTML = rows.length ? rows.map((inv, i) => `
-    <tr>
-      <td>${i + 1}</td>
-      <td><strong>${escapeHtml(inv.studentName)}</strong><br><span style="color:var(--text-3);font-size:11px;">${escapeHtml(inv.studentId)}</span></td>
-      <td>${escapeHtml(inv.classLabel)}</td>
-      <td>${escapeHtml(inv.feeType)}</td>
-      <td>${fmtNaira(inv.amount)}</td>
-      <td>${fmtNaira(inv.paid)}</td>
-      <td>${fmtNaira(inv.balance)}</td>
-      <td>${feeFmtDate(inv.dueDate)}</td>
-      <td>${invoiceStatusBadge(inv)}</td>
-      <td>
-        <button class="bs-export-btn" style="position:static;" onclick="openFeeHistoryModal({studentId:'${inv.studentId}'})">View</button>
-        ${inv.balance > 0 ? `<button class="bs-export-btn" style="position:static;border-color:#2563eb;color:#2563eb;margin-left:4px;" onclick="openRecordPaymentModal(${inv.id}, '${escapeHtml(inv.studentName)} — ${escapeHtml(inv.feeType)} (Balance: ${fmtNaira(inv.balance)})', ilViewList)">Pay</button>` : ''}
-      </td>
-    </tr>`).join('') : `<tr><td colspan="10" style="padding:24px;text-align:center;color:var(--text-3);">No invoices match these filters.</td></tr>`;
-  const totals = rows.reduce((acc, inv) => ({ invoiced: acc.invoiced + inv.amount, paid: acc.paid + inv.paid, balance: acc.balance + inv.balance }), { invoiced: 0, paid: 0, balance: 0 });
-  document.getElementById('il-summary').textContent = rows.length
-    ? `${rows.length} invoice${rows.length === 1 ? '' : 's'} — Invoiced ${fmtNaira(totals.invoiced)} · Paid ${fmtNaira(totals.paid)} · Balance ${fmtNaira(totals.balance)}`
-    : '';
-}
-
-// ── Class Invoice History ──
-async function cihInit() {
-  await populateFeeTermSelect('cih-term');
-  populateFeeClassSelect('cih-class');
-}
-async function cihLoadList() {
-  const academicId = document.getElementById('cih-term').value;
-  const classCode = document.getElementById('cih-class').value;
-  if (!classCode) return showToast('Select a class');
-  const params = new URLSearchParams({ classCode });
-  if (academicId) params.set('academicId', academicId);
-  try {
-    const data = await apiFetch(`/api/admin/fees/invoices?${params.toString()}`);
-    const invoices = data.invoices || [];
-    document.getElementById('cih-results-card').style.display = '';
-    const tbody = document.getElementById('cih-tbody');
-    tbody.innerHTML = invoices.length ? invoices.map((inv, i) => `
-      <tr>
-        <td>${i + 1}</td>
-        <td>${escapeHtml(inv.studentName)}</td>
-        <td>${escapeHtml(inv.feeType)}</td>
-        <td>${fmtNaira(inv.amount)}</td>
-        <td>${fmtNaira(inv.paid)}</td>
-        <td>${fmtNaira(inv.balance)}</td>
-        <td>${feeFmtDate(inv.dueDate)}</td>
-        <td>${invoiceStatusBadge(inv)}</td>
-      </tr>`).join('') : `<tr><td colspan="8" style="padding:24px;text-align:center;color:var(--text-3);">No invoices for this class/term.</td></tr>`;
-    document.getElementById('cih-summary').textContent = `${data.summary.count} invoices — Invoiced ${fmtNaira(data.summary.totalInvoiced)} · Paid ${fmtNaira(data.summary.totalPaid)} · Balance ${fmtNaira(data.summary.totalBalance)}`;
-  } catch (e) {
-    showToast(e.message);
-  }
-}
-
-// ── Family Fees History ──
-let _ffhData = [];
-async function ffhInit() {
-  try {
-    const data = await apiFetch('/api/admin/fees/families');
-    _ffhData = data.families || [];
-    const totalBalance = _ffhData.reduce((sum, f) => sum + f.totals.balance, 0);
-    const withBalance = _ffhData.filter(f => f.totals.balance > 0).length;
-    document.getElementById('ffh-stats').innerHTML = `
-      <div style="flex:1;min-width:130px;border:1px solid var(--border);border-radius:var(--radius-sm);padding:10px 14px;"><div style="font-size:20px;font-weight:800;color:var(--text-1);">${_ffhData.length}</div><div style="font-size:11px;color:var(--text-3);">Families</div></div>
-      <div style="flex:1;min-width:130px;border:1px solid var(--border);border-radius:var(--radius-sm);padding:10px 14px;"><div style="font-size:20px;font-weight:800;color:var(--amber);">${withBalance}</div><div style="font-size:11px;color:var(--text-3);">With Balance Due</div></div>
-      <div style="flex:1;min-width:130px;border:1px solid var(--border);border-radius:var(--radius-sm);padding:10px 14px;"><div style="font-size:20px;font-weight:800;color:var(--red);">${fmtNaira(totalBalance)}</div><div style="font-size:11px;color:var(--text-3);">Total Outstanding</div></div>
-    `;
-    ffhRenderTable();
-  } catch (e) {
-    showToast(e.message);
-  }
-}
-function ffhRenderTable() {
-  const q = (document.getElementById('ffh-search').value || '').toLowerCase();
-  const rows = _ffhData.filter(f => !q ||
-    f.parentEmail.toLowerCase().includes(q) ||
-    f.students.some(s => s.name.toLowerCase().includes(q) || s.id.toLowerCase().includes(q)));
-  const tbody = document.getElementById('ffh-tbody');
-  tbody.innerHTML = rows.length ? rows.map((f, i) => `
-    <tr>
-      <td>${i + 1}</td>
-      <td>${escapeHtml(f.parentEmail)}</td>
-      <td>${f.students.map(s => `${escapeHtml(s.name)} <span style="color:var(--text-3);">(${escapeHtml(s.classCode)})</span>`).join('<br>')}</td>
-      <td>${fmtNaira(f.totals.invoiced)}</td>
-      <td>${fmtNaira(f.totals.paid)}</td>
-      <td style="${f.totals.balance > 0 ? 'color:var(--red);font-weight:700;' : ''}">${fmtNaira(f.totals.balance)}</td>
-      <td><button class="bs-export-btn" style="position:static;" onclick="openFeeHistoryModal({parentEmail:'${escapeHtml(f.parentEmail)}'})">Fees Records</button></td>
-    </tr>`).join('') : `<tr><td colspan="7" style="padding:24px;text-align:center;color:var(--text-3);">No families with a parent email on file yet.</td></tr>`;
-}
-
-// ── Review Payment Proofs (log a reported payment + review queue) ──
-async function rppInit() {
-  populateFeeStudentSelect('rpp-student');
-  document.getElementById('rpp-invoice').innerHTML = '<option value="">Select Student First</option>';
-  await rppLoadQueue();
-}
-async function rppLoadInvoices() {
-  const studentId = document.getElementById('rpp-student').value;
-  const select = document.getElementById('rpp-invoice');
-  if (!studentId) { select.innerHTML = '<option value="">Select Student First</option>'; return; }
-  try {
-    const data = await apiFetch(`/api/admin/fees/invoices?studentId=${encodeURIComponent(studentId)}`);
-    const open = (data.invoices || []).filter(inv => inv.balance > 0);
-    select.innerHTML = open.length
-      ? open.map(inv => `<option value="${inv.id}">${escapeHtml(inv.feeType)} — Balance ${fmtNaira(inv.balance)}</option>`).join('')
-      : '<option value="">No outstanding invoices for this student</option>';
-  } catch (e) {
-    showToast(e.message);
-  }
-}
-async function submitPaymentProof() {
-  const invoiceId = document.getElementById('rpp-invoice').value;
-  const amount = document.getElementById('rpp-amount').value;
-  const method = document.getElementById('rpp-method').value;
-  const reference = document.getElementById('rpp-reference').value.trim();
-  const note = document.getElementById('rpp-note').value.trim();
-  if (!invoiceId) return showToast('Select an invoice');
-  try {
-    await apiFetch(`/api/admin/fees/invoices/${invoiceId}/payments`, {
-      method: 'POST',
-      body: JSON.stringify({ amount, method, reference, note, status: 'pending' }),
-    });
-    showToast('Submitted for review');
-    document.getElementById('rpp-amount').value = '';
-    document.getElementById('rpp-reference').value = '';
-    document.getElementById('rpp-note').value = '';
-    rppLoadQueue();
-  } catch (e) {
-    showToast(e.message);
-  }
-}
-async function rppLoadQueue() {
-  const tbody = document.getElementById('rpp-tbody');
-  try {
-    const data = await apiFetch('/api/admin/fees/payments?status=pending');
-    const rows = data.payments || [];
-    tbody.innerHTML = rows.length ? rows.map((p, i) => `
-      <tr>
-        <td>${i + 1}</td>
-        <td>${escapeHtml(p.studentName)}</td>
-        <td>${escapeHtml(p.feeType)}</td>
-        <td>${fmtNaira(p.amount)}</td>
-        <td>${escapeHtml(p.method)}</td>
-        <td>${escapeHtml(p.reference || '-')}</td>
-        <td>${feeFmtDate(p.recordedAt)}</td>
-        <td>
-          <button class="bs-export-btn" style="position:static;border-color:var(--green);color:var(--green);" onclick="rppReview(${p.id}, 'successful')">Approve</button>
-          <button class="bs-export-btn" style="position:static;border-color:var(--red);color:var(--red);margin-left:4px;" onclick="rppReview(${p.id}, 'failed')">Reject</button>
-        </td>
-      </tr>`).join('') : `<tr><td colspan="8" style="padding:24px;text-align:center;color:var(--text-3);">Nothing awaiting review.</td></tr>`;
-  } catch (e) {
-    tbody.innerHTML = `<tr><td colspan="8" style="padding:24px;text-align:center;color:var(--text-3);">${escapeHtml(e.message)}</td></tr>`;
-  }
-}
-async function rppReview(paymentId, status) {
-  try {
-    await apiFetch(`/api/admin/fees/payments/${paymentId}/status`, { method: 'POST', body: JSON.stringify({ status }) });
-    showToast(status === 'successful' ? 'Payment approved' : 'Payment rejected');
-    rppLoadQueue();
-  } catch (e) {
-    showToast(e.message);
-  }
-}
-
-// ── Successful Payments ──
-// NOTE: ids/functions are prefixed `fsp` (not `sp`) because the pre-existing
-// Payroll "Staff Positions" screen already uses id="sp-tbody"/"sp-showing" —
-// this avoids colliding with that (out-of-scope, sibling-owned) markup.
-let _fspData = [];
-function fspInit() {
-  document.getElementById('fsp-results-card').style.display = 'none';
-  const today = new Date().toISOString().slice(0, 10);
-  document.getElementById('fsp-date-to').value = today;
-  const past = new Date(); past.setDate(past.getDate() - 30);
-  document.getElementById('fsp-date-from').value = past.toISOString().slice(0, 10);
-}
-async function fspViewReport() {
-  const from = document.getElementById('fsp-date-from').value;
-  const to = document.getElementById('fsp-date-to').value;
-  const channel = document.getElementById('fsp-channel').value;
-  if (!from || !to) { showToast('Please select a date range'); return; }
-  const fmt = d => d.split('-').reverse().join('-');
-  document.getElementById('fsp-results-title').textContent = `Report of Fees Received Between ${fmt(from)} — ${fmt(to)}`;
-  const params = new URLSearchParams({ from, to, status: 'successful' });
-  if (channel) params.set('method', channel);
-  try {
-    const data = await apiFetch(`/api/admin/fees/payments?${params.toString()}`);
-    _fspData = data.payments || [];
-    document.getElementById('fsp-results-card').style.display = '';
-    fspRenderTable();
-  } catch (e) {
-    showToast(e.message);
-  }
-}
-function fspRenderTable() {
-  const q = (document.getElementById('fsp-search').value || '').toLowerCase();
-  const rows = _fspData.filter(r => !q || JSON.stringify(r).toLowerCase().includes(q));
-  const tbody = document.getElementById('fsp-tbody');
-  tbody.innerHTML = rows.length
-    ? rows.map((r, i) => `<tr><td>${i + 1}</td><td>${feeFmtDate(r.recordedAt)}</td><td>${escapeHtml(r.studentName)}</td><td>${escapeHtml(r.classLabel)}</td><td>${escapeHtml(r.feeType)}</td><td>${fmtNaira(r.amount)}</td><td>${escapeHtml(r.method)}</td><td>${escapeHtml(r.reference || '-')}</td><td>${escapeHtml(r.recordedByName || '-')}</td></tr>`).join('')
-    : `<tr><td colspan="9" style="padding:24px;text-align:center;color:var(--text-3);">No data available in table</td></tr>`;
-  document.getElementById('fsp-showing').textContent = `Showing ${rows.length} of ${_fspData.length} entries`;
-  const total = rows.reduce((sum, r) => sum + r.amount, 0);
-  document.getElementById('fsp-total').textContent = `Total : ${fmtNaira(total)}`;
-}
-
-// ── All Payment Attempts ──
-let _apData = [];
-function apInit() {
-  document.getElementById('ap-results-card').style.display = 'none';
-  const today = new Date().toISOString().slice(0, 10);
-  document.getElementById('ap-date-to').value = today;
-  const past = new Date(); past.setDate(past.getDate() - 183);
-  document.getElementById('ap-date-from').value = past.toISOString().slice(0, 10);
-}
-async function apViewLog() {
-  const from = document.getElementById('ap-date-from').value;
-  const to = document.getElementById('ap-date-to').value;
-  const status = document.getElementById('ap-status').value;
-  const method = document.getElementById('ap-channel').value;
-  if (!from || !to) { showToast('Please select a date range'); return; }
-  const fmt = d => d.split('-').reverse().join('-');
-  document.getElementById('ap-results-title').textContent = `Payment Attempts Log  |  ${fmt(from)}  -  ${fmt(to)}`;
-  const params = new URLSearchParams({ from, to });
-  if (status && status !== 'all') params.set('status', status);
-  if (method) params.set('method', method);
-  try {
-    const data = await apiFetch(`/api/admin/fees/payments?${params.toString()}`);
-    _apData = data.payments || [];
-    document.getElementById('ap-results-card').style.display = '';
-    apRenderTable();
-  } catch (e) {
-    showToast(e.message);
-  }
-}
-function apRenderTable() {
-  const q = (document.getElementById('ap-search').value || '').toLowerCase();
-  const rows = _apData.filter(r => !q || JSON.stringify(r).toLowerCase().includes(q));
-  const tbody = document.getElementById('ap-tbody');
-  tbody.innerHTML = rows.length
-    ? rows.map((r, i) => `<tr><td>${i + 1}</td><td>${feeFmtDate(r.recordedAt)}</td><td>${escapeHtml(r.studentName)}</td><td>${escapeHtml(r.classLabel)}</td><td>${escapeHtml(r.feeType)}</td><td>${escapeHtml(r.method)}</td><td>${fmtNaira(r.amount)}</td><td>${escapeHtml(r.reference || '-')}</td><td>${paymentStatusBadge(r.status)}</td></tr>`).join('')
-    : `<tr><td colspan="9" style="padding:24px;text-align:center;color:var(--text-3);">No matching records found</td></tr>`;
-  document.getElementById('ap-showing').textContent = `Showing ${rows.length} of ${_apData.length} entries`;
-  const total = rows.filter(r => r.status === 'successful').reduce((sum, r) => sum + r.amount, 0);
-  document.getElementById('ap-total').textContent = `Total Successful : ${fmtNaira(total)}`;
-}
-
-// ── Fees Debtors ──
-let _fdData = [];
-async function fdInit() {
-  document.getElementById('fd-results-card').style.display = 'none';
-  await populateFeeTermSelect('fd-term');
-  populateFeeClassSelect('fd-class');
-}
-async function fdLoadDebtors() {
-  const academicId = document.getElementById('fd-term').value;
-  const classCode = document.getElementById('fd-class').value;
-  const params = new URLSearchParams();
-  if (academicId) params.set('academicId', academicId);
-  if (classCode) params.set('classCode', classCode);
-  try {
-    const data = await apiFetch(`/api/admin/fees/debtors?${params.toString()}`);
-    _fdData = data.debtors || [];
-    document.getElementById('fd-results-card').style.display = '';
-    fdRenderTable();
-  } catch (e) {
-    showToast(e.message);
-  }
-}
-function fdRenderTable() {
-  const q = (document.getElementById('fd-search').value || '').toLowerCase();
-  const rows = _fdData.filter(r => !q || r.studentName.toLowerCase().includes(q) || r.studentId.toLowerCase().includes(q));
-  const tbody = document.getElementById('fd-tbody');
-  tbody.innerHTML = rows.length
-    ? rows.map((r, i) => `<tr><td>${i + 1}</td><td>${escapeHtml(r.studentName)}</td><td>${escapeHtml(r.studentId)}</td><td>${escapeHtml(r.classLabel)}</td><td>${r.invoiceCount}</td><td>${fmtNaira(r.totalInvoiced)}</td><td>${fmtNaira(r.totalPaid)}</td><td style="color:var(--red);font-weight:700;">${fmtNaira(r.balance)}</td><td>${feeFmtDate(r.dueDate)}${r.overdue ? ' <span style="font-size:9px;font-weight:700;padding:2px 7px;border-radius:20px;background:var(--red-bg);color:var(--red);">Overdue</span>' : ''}</td><td><button class="bs-export-btn" style="position:static;" onclick="openFeeHistoryModal({studentId:'${r.studentId}'})">View</button></td></tr>`).join('')
-    : `<tr><td colspan="10" style="padding:24px;text-align:center;color:var(--text-3);">No outstanding balances for these filters.</td></tr>`;
-  document.getElementById('fd-showing').textContent = `Showing ${rows.length} of ${_fdData.length} entries`;
-  const total = rows.reduce((sum, r) => sum + r.balance, 0);
-  document.getElementById('fd-total').textContent = `Total Balance Due : ${fmtNaira(total)}`;
-}
-
-// Auto-open date picker on click/focus anywhere in the portal
-document.addEventListener('click', function(e) {
-  if (e.target && e.target.type === 'date') {
-    try { e.target.showPicker(); } catch(_) {}
-  }
-});
-document.addEventListener('focus', function(e) {
-  if (e.target && e.target.type === 'date') {
-    try { e.target.showPicker(); } catch(_) {}
-  }
-}, true);
-
-// ── FINANCE: HRM/PAYROLL + INCOME & EXPENSES (feature/finance-payroll-expenses) ──
-// Self-contained: own state, own helpers, own DOM ids. Kept separate from the
-// rest of admin-api.js so it merges cleanly alongside sibling finance branches.
-
-function finMoney(n) {
-  return '₦' + Number(n || 0).toLocaleString('en-NG', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-}
-function finToday() {
-  return new Date().toISOString().slice(0, 10);
-}
-function finStaffOptions(selectedId) {
-  const staff = (state.setup && state.setup.staff) || [];
-  return staff.map(s => `<option value="${s.id}"${s.id === selectedId ? ' selected' : ''}>${escapeHtml(s.name)} (${escapeHtml(s.roleLabel || s.role)})</option>`).join('');
-}
-function finStatusPill(status, map) {
-  const colors = map || { pending: '#d97706', outstanding: '#d97706', approved: '#2563eb', repaying: '#2563eb', dispensed: '#059669', paid: '#059669', repaid: '#059669', rejected: '#ef4444' };
-  const c = colors[status] || 'var(--text-2)';
-  return `<span style="display:inline-block;padding:2px 9px;border-radius:20px;font-size:10px;font-weight:700;background:${c}22;color:${c};text-transform:capitalize;">${escapeHtml(status)}</span>`;
-}
-
-// ── EXPENSE REQUESTS (approval workflow) ──
-let _erData = [];
-async function erInit() {
-  document.getElementById('er-tbody').innerHTML = '<tr><td colspan="9" style="padding:28px;text-align:center;color:var(--text-3);">Loading…</td></tr>';
-  try {
-    const data = await apiFetch('/api/admin/finance/expense-requests');
-    _erData = data.requests || [];
-  } catch (err) {
-    _erData = [];
-    showToast(err.message || 'Failed to load expense requests');
-  }
-  erRenderTable();
-}
-function erRenderTable() {
-  const statusFilter = (document.getElementById('er-status') || {}).value || '';
-  const search = ((document.getElementById('er-search') || {}).value || '').toLowerCase();
-  const rows = _erData.filter(r => {
-    if (statusFilter && r.status !== statusFilter) return false;
-    if (search && !(`${r.title} ${r.category} ${r.requestedByName}`.toLowerCase().includes(search))) return false;
-    return true;
-  });
-  const tbody = document.getElementById('er-tbody');
-  if (!rows.length) {
-    tbody.innerHTML = '<tr><td colspan="9" style="padding:28px;text-align:center;color:var(--text-3);">No expense requests found.</td></tr>';
-  } else {
-    tbody.innerHTML = rows.map((r, i) => {
-      let actions = '';
-      if (r.status === 'pending') {
-        actions = `<button class="bs-toggle-btn" style="padding:4px 10px;font-size:10px;color:#059669;" onclick="erDecide(${r.id},'approve')">Approve</button> <button class="bs-toggle-btn" style="padding:4px 10px;font-size:10px;color:#ef4444;" onclick="erDecide(${r.id},'reject')">Reject</button>`;
-      } else if (r.status === 'approved') {
-        actions = `<button class="bs-toggle-btn" style="padding:4px 10px;font-size:10px;color:#2563eb;" onclick="erDecide(${r.id},'dispense')">Mark Dispensed</button>`;
-      } else {
-        actions = '—';
-      }
-      return `<tr><td>${i + 1}</td><td>${escapeHtml(r.title)}</td><td>${escapeHtml(r.category || '')}</td><td>${finMoney(r.amount)}</td><td>${escapeHtml(r.requestedByName)}</td><td>${new Date(r.requestedAt).toLocaleDateString()}</td><td>${finStatusPill(r.status)}</td><td>${escapeHtml(r.approvedByName || '—')}</td><td>${actions}</td></tr>`;
-    }).join('');
-  }
-  document.getElementById('er-showing').textContent = `Showing ${rows.length} of ${_erData.length} entries`;
-
-  const sum = (pred) => _erData.filter(pred).reduce((t, r) => t + Number(r.amount), 0);
-  const count = (pred) => _erData.filter(pred).length;
-  document.getElementById('er-stat-total').textContent = finMoney(_erData.reduce((t, r) => t + Number(r.amount), 0));
-  document.getElementById('er-stat-total-count').textContent = `${_erData.length} Entries`;
-  document.getElementById('er-stat-pending').textContent = finMoney(sum(r => r.status === 'pending'));
-  document.getElementById('er-stat-pending-count').textContent = `${count(r => r.status === 'pending')} Requests`;
-  document.getElementById('er-stat-approved').textContent = finMoney(sum(r => r.status === 'approved'));
-  document.getElementById('er-stat-approved-count').textContent = `${count(r => r.status === 'approved')} Requests`;
-  document.getElementById('er-stat-dispensed').textContent = finMoney(sum(r => r.status === 'dispensed'));
-  document.getElementById('er-stat-dispensed-count').textContent = `${count(r => r.status === 'dispensed')} Requests`;
-}
-function erOpenModal() {
-  ['er-form-title', 'er-form-category', 'er-form-amount', 'er-form-reason'].forEach(id => document.getElementById(id).value = '');
-  document.getElementById('er-modal').style.display = 'flex';
-}
-function erCloseModal() { document.getElementById('er-modal').style.display = 'none'; }
-async function erSubmit() {
-  const title = document.getElementById('er-form-title').value.trim();
-  const amount = Number(document.getElementById('er-form-amount').value);
-  if (!title || !amount || amount <= 0) { showToast('Title and a positive amount are required'); return; }
-  try {
-    await apiFetch('/api/admin/finance/expense-requests', {
-      method: 'POST',
-      body: JSON.stringify({
-        title,
-        category: document.getElementById('er-form-category').value.trim(),
-        amount,
-        reason: document.getElementById('er-form-reason').value.trim(),
-      }),
-    });
-    erCloseModal();
-    showToast('Expense request submitted');
-    erInit();
-  } catch (err) { showToast(err.message || 'Failed to submit request'); }
-}
-async function erDecide(id, action) {
-  try {
-    await apiFetch(`/api/admin/finance/expense-requests/${id}/decision`, { method: 'POST', body: JSON.stringify({ action }) });
-    showToast(action === 'approve' ? 'Request approved' : action === 'reject' ? 'Request rejected' : 'Marked dispensed');
-    erInit();
-  } catch (err) { showToast(err.message || 'Action failed'); }
-}
-
-// ── EXPENSES (Expenditures) ──
-let _expData = [];
-async function expInit() {
-  document.getElementById('exp-tbody').innerHTML = '<tr><td colspan="7" style="padding:28px;text-align:center;color:var(--text-3);">Loading…</td></tr>';
-  try {
-    const data = await apiFetch('/api/admin/finance/expenses');
-    _expData = data.expenses || [];
-  } catch (err) {
-    _expData = [];
-    showToast(err.message || 'Failed to load expenses');
-  }
-  const catSel = document.getElementById('exp-category');
-  const cats = [...new Set(_expData.map(e => e.category))].sort();
-  const prevVal = catSel.value;
-  catSel.innerHTML = '<option value="">All Categories</option>' + cats.map(c => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`).join('');
-  catSel.value = cats.includes(prevVal) ? prevVal : '';
-  expRenderTable();
-}
-function expRenderTable() {
-  const catFilter = (document.getElementById('exp-category') || {}).value || '';
-  const search = ((document.getElementById('exp-search') || {}).value || '').toLowerCase();
-  const rows = _expData.filter(e => {
-    if (catFilter && e.category !== catFilter) return false;
-    if (search && !((e.description || '').toLowerCase().includes(search))) return false;
-    return true;
-  });
-  const tbody = document.getElementById('exp-tbody');
-  tbody.innerHTML = rows.length ? rows.map((e, i) => `<tr><td>${i + 1}</td><td>${escapeHtml(e.category)}</td><td>${escapeHtml(e.description || '—')}</td><td>${finMoney(e.amount)}</td><td>${e.expenseDate}</td><td>${escapeHtml(e.recordedByName)}</td><td>${e.requestId ? 'Expense Request #' + e.requestId : 'Direct entry'}</td></tr>`).join('')
-    : '<tr><td colspan="7" style="padding:28px;text-align:center;color:var(--text-3);">No expenses recorded yet.</td></tr>';
-
-  const total = _expData.reduce((t, e) => t + Number(e.amount), 0);
-  const today = finToday();
-  const month = today.slice(0, 7);
-  document.getElementById('exp-stat-total').textContent = finMoney(total);
-  document.getElementById('exp-stat-total-count').textContent = `${_expData.length} Entries`;
-  document.getElementById('exp-stat-avg').textContent = finMoney(_expData.length ? total / _expData.length : 0);
-  document.getElementById('exp-stat-today').textContent = finMoney(_expData.filter(e => e.expenseDate === today).reduce((t, e) => t + Number(e.amount), 0));
-  document.getElementById('exp-stat-month').textContent = finMoney(_expData.filter(e => (e.expenseDate || '').slice(0, 7) === month).reduce((t, e) => t + Number(e.amount), 0));
-  document.getElementById('exp-total-label').textContent = finMoney(rows.reduce((t, e) => t + Number(e.amount), 0));
-
-  const catMap = new Map();
-  _expData.forEach(e => catMap.set(e.category, (catMap.get(e.category) || { amount: 0, count: 0 })));
-  _expData.forEach(e => { const c = catMap.get(e.category); c.amount += Number(e.amount); c.count += 1; });
-  const catRows = [...catMap.entries()].sort((a, b) => b[1].amount - a[1].amount);
-  const catTbody = document.getElementById('exp-cat-tbody');
-  catTbody.innerHTML = catRows.length ? catRows.map(([cat, v], i) => `<tr><td>${i + 1}</td><td>${escapeHtml(cat)}</td><td>${finMoney(v.amount)}</td><td>${v.count}</td><td>${total ? Math.round(v.amount / total * 100) : 0}%</td></tr>`).join('')
-    : '<tr><td colspan="5" style="padding:20px;text-align:center;color:var(--text-3);">No expense data available.</td></tr>';
-}
-function expOpenModal() {
-  ['exp-form-category', 'exp-form-description', 'exp-form-amount'].forEach(id => document.getElementById(id).value = '');
-  document.getElementById('exp-form-date').value = finToday();
-  document.getElementById('exp-modal').style.display = 'flex';
-}
-function expCloseModal() { document.getElementById('exp-modal').style.display = 'none'; }
-async function expSubmit() {
-  const category = document.getElementById('exp-form-category').value.trim();
-  const amount = Number(document.getElementById('exp-form-amount').value);
-  if (!category || !amount || amount <= 0) { showToast('Category and a positive amount are required'); return; }
-  try {
-    await apiFetch('/api/admin/finance/expenses', {
-      method: 'POST',
-      body: JSON.stringify({
-        category,
-        description: document.getElementById('exp-form-description').value.trim(),
-        amount,
-        date: document.getElementById('exp-form-date').value || finToday(),
-      }),
-    });
-    expCloseModal();
-    showToast('Expense recorded');
-    expInit();
-  } catch (err) { showToast(err.message || 'Failed to record expense'); }
-}
-
-function switchIeView(viewId, btn) {
-  const panel = btn.closest('.tab-panel');
-  panel.querySelectorAll('[id^="ie-view-"]').forEach(v => v.style.display = 'none');
-  const el = document.getElementById('ie-view-' + viewId);
-  if (el) el.style.display = '';
-  panel.querySelectorAll('.ie-inner-tab').forEach(t => {
-    t.style.borderBottomColor = 'transparent';
-    t.style.color = 'var(--text-2)';
-    t.style.fontWeight = '700';
-  });
-  btn.style.borderBottomColor = '#2563eb';
-  btn.style.color = '#2563eb';
-  if (viewId === 'expHeads') financeCategoryLoad('expense');
-  if (viewId === 'incomeHeads') financeCategoryLoad('income');
-}
-
-async function financeCategoryLoad(type) {
-  const tbody = document.getElementById(type === 'expense' ? 'exp-heads-tbody' : 'inc-heads-tbody');
-  if (!tbody) return;
-  try {
-    const data = await apiFetch(`/api/admin/finance/categories?type=${type}`);
-    const rows = data.categories || [];
-    tbody.innerHTML = rows.length
-      ? rows.map((c, i) => `<tr><td>${i + 1}</td><td>${escapeHtml(c.name)}</td><td><button class="del-btn" style="padding:4px 10px;font-size:11px;" onclick="financeCategoryDelete(${c.id},'${type}')">Remove</button></td></tr>`).join('')
-      : '<tr><td colspan="3" style="padding:20px;text-align:center;color:var(--text-3);">No categories added yet.</td></tr>';
-  } catch (err) {
-    tbody.innerHTML = `<tr><td colspan="3" style="padding:20px;text-align:center;color:var(--red);">${escapeHtml(err.message)}</td></tr>`;
-  }
-}
-
-async function financeCategoryAdd(type) {
-  const input = document.getElementById(type === 'expense' ? 'exp-head-name' : 'inc-head-name');
-  const name = input.value.trim();
-  if (!name) { showToast('Enter a category name'); return; }
-  try {
-    await apiFetch('/api/admin/finance/categories', { method: 'POST', body: JSON.stringify({ type, name }) });
-    input.value = '';
-    showToast('Category added');
-    financeCategoryLoad(type);
-  } catch (err) {
-    showToast(err.message);
-  }
-}
-
-async function financeCategoryDelete(id, type) {
-  if (!confirm('Remove this category?')) return;
-  try {
-    await apiFetch(`/api/admin/finance/categories/${id}`, { method: 'DELETE' });
-    financeCategoryLoad(type);
-  } catch (err) {
-    showToast(err.message);
-  }
-}
-
-// ── INCOME ──
-let _incData = [];
-async function incInit() {
-  document.getElementById('inc-tbody').innerHTML = '<tr><td colspan="6" style="padding:28px;text-align:center;color:var(--text-3);">Loading…</td></tr>';
-  try {
-    const data = await apiFetch('/api/admin/finance/income');
-    _incData = data.income || [];
-  } catch (err) {
-    _incData = [];
-    showToast(err.message || 'Failed to load income');
-  }
-  const catSel = document.getElementById('inc-category');
-  const cats = [...new Set(_incData.map(e => e.category))].sort();
-  const prevVal = catSel.value;
-  catSel.innerHTML = '<option value="">All Categories</option>' + cats.map(c => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`).join('');
-  catSel.value = cats.includes(prevVal) ? prevVal : '';
-  incRenderTable();
-}
-function incRenderTable() {
-  const catFilter = (document.getElementById('inc-category') || {}).value || '';
-  const search = ((document.getElementById('inc-search') || {}).value || '').toLowerCase();
-  const rows = _incData.filter(e => {
-    if (catFilter && e.category !== catFilter) return false;
-    if (search && !((e.description || '').toLowerCase().includes(search))) return false;
-    return true;
-  });
-  const tbody = document.getElementById('inc-tbody');
-  tbody.innerHTML = rows.length ? rows.map((e, i) => `<tr><td>${i + 1}</td><td>${escapeHtml(e.category)}</td><td>${escapeHtml(e.description || '—')}</td><td>${finMoney(e.amount)}</td><td>${e.incomeDate}</td><td>${escapeHtml(e.recordedByName)}</td></tr>`).join('')
-    : '<tr><td colspan="6" style="padding:28px;text-align:center;color:var(--text-3);">No income recorded yet.</td></tr>';
-
-  const total = _incData.reduce((t, e) => t + Number(e.amount), 0);
-  const today = finToday();
-  const month = today.slice(0, 7);
-  document.getElementById('inc-stat-total').textContent = finMoney(total);
-  document.getElementById('inc-stat-total-count').textContent = `${_incData.length} Entries`;
-  document.getElementById('inc-stat-avg').textContent = finMoney(_incData.length ? total / _incData.length : 0);
-  document.getElementById('inc-stat-today').textContent = finMoney(_incData.filter(e => e.incomeDate === today).reduce((t, e) => t + Number(e.amount), 0));
-  document.getElementById('inc-stat-month').textContent = finMoney(_incData.filter(e => (e.incomeDate || '').slice(0, 7) === month).reduce((t, e) => t + Number(e.amount), 0));
-  document.getElementById('inc-total-label').textContent = finMoney(rows.reduce((t, e) => t + Number(e.amount), 0));
-
-  const catMap = new Map();
-  _incData.forEach(e => catMap.set(e.category, (catMap.get(e.category) || { amount: 0, count: 0 })));
-  _incData.forEach(e => { const c = catMap.get(e.category); c.amount += Number(e.amount); c.count += 1; });
-  const catRows = [...catMap.entries()].sort((a, b) => b[1].amount - a[1].amount);
-  const catTbody = document.getElementById('inc-cat-tbody');
-  catTbody.innerHTML = catRows.length ? catRows.map(([cat, v], i) => `<tr><td>${i + 1}</td><td>${escapeHtml(cat)}</td><td>${finMoney(v.amount)}</td><td>${v.count}</td><td>${total ? Math.round(v.amount / total * 100) : 0}%</td></tr>`).join('')
-    : '<tr><td colspan="5" style="padding:20px;text-align:center;color:var(--text-3);">No income data available.</td></tr>';
-}
-function incOpenModal() {
-  ['inc-form-category', 'inc-form-description', 'inc-form-amount'].forEach(id => document.getElementById(id).value = '');
-  document.getElementById('inc-form-date').value = finToday();
-  document.getElementById('inc-modal').style.display = 'flex';
-}
-function incCloseModal() { document.getElementById('inc-modal').style.display = 'none'; }
-async function incSubmit() {
-  const category = document.getElementById('inc-form-category').value.trim();
-  const amount = Number(document.getElementById('inc-form-amount').value);
-  if (!category || !amount || amount <= 0) { showToast('Category and a positive amount are required'); return; }
-  try {
-    await apiFetch('/api/admin/finance/income', {
-      method: 'POST',
-      body: JSON.stringify({
-        category,
-        description: document.getElementById('inc-form-description').value.trim(),
-        amount,
-        date: document.getElementById('inc-form-date').value || finToday(),
-      }),
-    });
-    incCloseModal();
-    showToast('Income recorded');
-    incInit();
-  } catch (err) { showToast(err.message || 'Failed to record income'); }
-}
-
-// ── INCOME & EXPENSES ANALYTICS ──
-async function ieaInit() {
-  let data;
-  try {
-    data = await apiFetch('/api/admin/finance/analytics');
-  } catch (err) {
-    showToast(err.message || 'Failed to load analytics');
-    return;
-  }
-  document.getElementById('iea-total-income').textContent = finMoney(data.totalIncome);
-  document.getElementById('iea-income-txn').textContent = `${data.incomeCount} Transactions`;
-  document.getElementById('iea-total-exp').textContent = finMoney(data.totalExpenses);
-  document.getElementById('iea-exp-txn').textContent = `${data.expenseCount} Transactions`;
-  document.getElementById('iea-net').textContent = finMoney(data.net);
-  const netLabel = document.getElementById('iea-net-label');
-  netLabel.style.color = data.net >= 0 ? '#059669' : '#ef4444';
-  netLabel.textContent = data.net >= 0 ? 'Surplus' : 'Deficit';
-
-  const expTbody = document.getElementById('iea-exp-tbody');
-  expTbody.innerHTML = data.expensesByCategory.length ? data.expensesByCategory.map((c, i) => `<tr><td>${i + 1}</td><td>${escapeHtml(c.category)}</td><td>${finMoney(c.amount)}</td><td>${c.count}</td><td>${data.totalExpenses ? Math.round(c.amount / data.totalExpenses * 100) : 0}%</td></tr>`).join('')
-    : '<tr><td colspan="5" style="padding:20px;text-align:center;color:var(--text-3);">No Data Found</td></tr>';
-
-  const incTbody = document.getElementById('iea-inc-tbody');
-  incTbody.innerHTML = data.incomeByCategory.length ? data.incomeByCategory.map((c, i) => `<tr><td>${i + 1}</td><td>${escapeHtml(c.category)}</td><td>${finMoney(c.amount)}</td><td>${c.count}</td><td>${data.totalIncome ? Math.round(c.amount / data.totalIncome * 100) : 0}%</td></tr>`).join('')
-    : '<tr><td colspan="5" style="padding:20px;text-align:center;color:var(--text-3);">No Data Found</td></tr>';
-
-  const trendTbody = document.getElementById('iea-trend-tbody');
-  trendTbody.innerHTML = data.monthlyTrend.length ? data.monthlyTrend.map(m => `<tr><td>${m.month}</td><td>${finMoney(m.income)}</td><td>${finMoney(m.expenses)}</td><td style="color:${m.net >= 0 ? '#059669' : '#ef4444'};">${finMoney(m.net)}</td></tr>`).join('')
-    : '<tr><td colspan="4" style="padding:20px;text-align:center;color:var(--text-3);">No Data Found</td></tr>';
-}
-function switchIeaTab(tabId, btn) {
-  document.querySelectorAll('[id^="iea-tab-"]').forEach(t => t.style.display = 'none');
-  const el = document.getElementById('iea-tab-' + tabId);
-  if (el) el.style.display = '';
-  btn.closest('.card').querySelectorAll('.iea-tab').forEach(t => {
-    t.style.borderBottomColor = 'transparent';
-    t.style.color = 'var(--text-2)';
-  });
-  btn.style.borderBottomColor = '#2563eb';
-  btn.style.color = '#2563eb';
-}
-
-// ── MONTHLY SALARIES PROCESSING ──
-function finPeriodFromSelects(monthId, yearId) {
-  const month = document.getElementById(monthId).value;
-  const year = document.getElementById(yearId).value;
-  return month && year ? `${year}-${String(month).padStart(2, '0')}` : '';
-}
-function finMatchesEmpType(role, emptype) {
-  if (!emptype || emptype === 'all') return true;
-  if (emptype === 'teacher') return role === 'teacher';
-  if (emptype === 'non-teaching') return role === 'admin';
-  return true;
-}
-let _mspRates = [], _mspSalaries = [];
-function mspInit() {
-  const now = new Date();
-  document.getElementById('msp-month').value = String(now.getMonth() + 1);
-  document.getElementById('msp-year').value = String(now.getFullYear());
-  document.getElementById('msp-results-card').style.display = 'none';
-}
-async function mspLoadList() {
-  const emptype = document.getElementById('msp-emptype').value;
-  if (!emptype) { showToast('Please select Employee Type'); return; }
-  const period = finPeriodFromSelects('msp-month', 'msp-year');
-  const monthSel = document.getElementById('msp-month');
-  const monthName = monthSel.options[monthSel.selectedIndex].text;
-  const year = document.getElementById('msp-year').value;
-  const emptypeLabel = document.getElementById('msp-emptype').options[document.getElementById('msp-emptype').selectedIndex].text;
-  document.getElementById('msp-period-label').textContent = `Computing ${monthName} ${year} Salary`;
-  document.getElementById('msp-emptype-label').textContent = `Employee Type : ${emptypeLabel}`;
-  document.getElementById('msp-results-card').style.display = '';
-  try {
-    const [ratesData, salariesData] = await Promise.all([
-      apiFetch('/api/admin/payroll/rates'),
-      apiFetch(`/api/admin/payroll/salaries?period=${encodeURIComponent(period)}`),
-    ]);
-    _mspRates = ratesData.rates || [];
-    _mspSalaries = salariesData.salaries || [];
-  } catch (err) {
-    showToast(err.message || 'Failed to load payroll data');
-    _mspRates = []; _mspSalaries = [];
-  }
-  mspRenderTable(emptype, period);
-}
-function mspRenderTable(emptype, period) {
-  const tbody = document.getElementById('msp-tbody');
-  const rows = _mspRates.filter(s => finMatchesEmpType(s.role, emptype));
-  if (!rows.length) {
-    tbody.innerHTML = '<tr><td colspan="8" style="padding:32px;text-align:center;color:var(--text-3);">No staff records found for the selected criteria.</td></tr>';
-    document.getElementById('msp-showing').textContent = 'Showing 0 entries';
-    return;
-  }
-  tbody.innerHTML = rows.map((s, i) => {
-    const existing = _mspSalaries.find(sal => sal.staffId === s.staffId);
-    const base = existing ? existing.baseSalary : s.baseSalary;
-    const allow = existing ? existing.allowances : s.allowances;
-    const ded = existing ? existing.deductions : s.deductions;
-    const locked = existing && existing.status === 'paid';
-    const roleLabel = s.role === 'admin' ? 'Admin' : (s.teacherType === 'subject_teacher' ? 'Subject Teacher' : 'Class Teacher');
-    return `<tr data-staff="${s.staffId}">
-      <td>${i + 1}</td>
-      <td><div style="font-weight:600;font-size:12px;">${escapeHtml(s.name)}</div><div style="font-size:10px;color:var(--text-3);">${s.staffId}</div></td>
-      <td style="font-size:11px;color:var(--text-3);">${roleLabel}</td>
-      <td><input type="number" class="msp-base" value="${base}" ${locked ? 'disabled' : ''} style="width:100px;border:1px solid var(--border);border-radius:4px;padding:3px 6px;font-size:11px;" oninput="mspRecalc('${s.staffId}')"/></td>
-      <td><input type="number" class="msp-allow" value="${allow}" ${locked ? 'disabled' : ''} style="width:90px;border:1px solid var(--border);border-radius:4px;padding:3px 6px;font-size:11px;" oninput="mspRecalc('${s.staffId}')"/></td>
-      <td><input type="number" class="msp-ded" value="${ded}" ${locked ? 'disabled' : ''} style="width:90px;border:1px solid var(--border);border-radius:4px;padding:3px 6px;font-size:11px;" oninput="mspRecalc('${s.staffId}')"/></td>
-      <td class="msp-net" style="font-weight:700;">${finMoney(base + allow - ded)}</td>
-      <td>${existing ? finStatusPill(existing.status) : finStatusPill('not processed', { 'not processed': 'var(--text-3)' })}</td>
-    </tr>`;
-  }).join('');
-  document.getElementById('msp-showing').textContent = `Showing ${rows.length} entries`;
-  tbody.dataset.period = period;
-}
-function mspRecalc(staffId) {
-  const row = document.querySelector(`#msp-tbody tr[data-staff="${staffId}"]`);
-  if (!row) return;
-  const base = Number(row.querySelector('.msp-base').value) || 0;
-  const allow = Number(row.querySelector('.msp-allow').value) || 0;
-  const ded = Number(row.querySelector('.msp-ded').value) || 0;
-  row.querySelector('.msp-net').textContent = finMoney(base + allow - ded);
-}
-async function mspProcess() {
-  const tbody = document.getElementById('msp-tbody');
-  const period = tbody.dataset.period;
-  if (!period) { showToast('Load a list first'); return; }
-  const entries = [...tbody.querySelectorAll('tr[data-staff]')].map(row => ({
-    staffId: row.dataset.staff,
-    baseSalary: Number(row.querySelector('.msp-base').value) || 0,
-    allowances: Number(row.querySelector('.msp-allow').value) || 0,
-    deductions: Number(row.querySelector('.msp-ded').value) || 0,
-  }));
-  if (!entries.length) { showToast('Nothing to process'); return; }
-  try {
-    const data = await apiFetch('/api/admin/payroll/salaries/generate', {
-      method: 'POST',
-      body: JSON.stringify({ period, entries }),
-    });
-    showToast(`Processed ${data.processed} salary record(s) for ${period}`);
-    _mspSalaries = data.salaries || [];
-    const emptype = document.getElementById('msp-emptype').value;
-    mspRenderTable(emptype, period);
-  } catch (err) { showToast(err.message || 'Failed to process salaries'); }
-}
-
-// ── SALARY PAYMENT SCHEDULE ──
-let _spsData = [];
-function spsInit() {
-  const now = new Date();
-  document.getElementById('sps-month').value = String(now.getMonth() + 1);
-  document.getElementById('sps-year').value = String(now.getFullYear());
-  document.getElementById('sps-results-card').style.display = 'none';
-}
-async function spsView() {
-  const month = document.getElementById('sps-month').value;
-  if (!month) { showToast('Please select a Salary Month'); return; }
-  const period = finPeriodFromSelects('sps-month', 'sps-year');
-  const monthSel = document.getElementById('sps-month');
-  const monthName = monthSel.options[monthSel.selectedIndex].text;
-  const year = document.getElementById('sps-year').value;
-  document.getElementById('sps-period-label').textContent = 'Salary Payment Schedule — ' + monthName + ' ' + year;
-  document.getElementById('sps-results-card').style.display = '';
-  try {
-    const data = await apiFetch(`/api/admin/payroll/salaries?period=${encodeURIComponent(period)}`);
-    _spsData = data.salaries || [];
-  } catch (err) {
-    _spsData = [];
-    showToast(err.message || 'Failed to load salary schedule');
-  }
-  spsRenderTable();
-}
-function spsRenderTable() {
-  const emptype = document.getElementById('sps-emptype').value;
-  const search = ((document.getElementById('sps-search') || {}).value || '').toLowerCase();
-  const rows = _spsData.filter(s => finMatchesEmpType(s.role, emptype) && (!search || s.name.toLowerCase().includes(search)));
-  const tbody = document.getElementById('sps-tbody');
-  if (!rows.length) {
-    tbody.innerHTML = '<tr><td colspan="9" style="padding:32px;text-align:center;color:var(--text-3);">No records found. Process this month\'s salaries first from Monthly Salaries Processing.</td></tr>';
-  } else {
-    tbody.innerHTML = rows.map((s, i) => {
-      const roleLabel = s.role === 'admin' ? 'Admin' : (s.teacherType === 'subject_teacher' ? 'Subject Teacher' : 'Class Teacher');
-      const action = s.status === 'paid' ? '—' : `<button class="bs-toggle-btn" style="padding:4px 10px;font-size:10px;color:#059669;" onclick="spsMarkPaid(${s.id})">Mark Paid</button>`;
-      return `<tr><td>${i + 1}</td><td>${escapeHtml(s.name)}</td><td>${roleLabel}</td><td>${finMoney(s.baseSalary)}</td><td>${finMoney(s.allowances)}</td><td>${finMoney(s.deductions)}</td><td style="font-weight:700;">${finMoney(s.netSalary)}</td><td>${finStatusPill(s.status)}</td><td>${action}</td></tr>`;
-    }).join('');
-  }
-  document.getElementById('sps-showing').textContent = `Showing ${rows.length} of ${_spsData.length} entries`;
-}
-async function spsMarkPaid(id) {
-  try {
-    await apiFetch(`/api/admin/payroll/salaries/${id}/pay`, { method: 'POST' });
-    showToast('Salary marked as paid');
-    spsView();
-  } catch (err) { showToast(err.message || 'Failed to mark paid'); }
-}
-
-// ── PAYROLL SETTINGS (Pay Rates) ──
-let _prRates = [];
-async function prInit() {
-  switchPrTab('scale', document.getElementById('pr-tab-scale'));
-  document.getElementById('pr-tbody').innerHTML = '<tr><td colspan="8" style="padding:28px;text-align:center;color:var(--text-3);">Loading…</td></tr>';
-  try {
-    const data = await apiFetch('/api/admin/payroll/rates');
-    _prRates = data.rates || [];
-  } catch (err) {
-    _prRates = [];
-    showToast(err.message || 'Failed to load pay rates');
-  }
-  prRenderTable();
-}
-function prRenderTable() {
-  const tbody = document.getElementById('pr-tbody');
-  if (!_prRates.length) {
-    tbody.innerHTML = '<tr><td colspan="8" style="padding:28px;text-align:center;color:var(--text-3);">No staff found.</td></tr>';
-    return;
-  }
-  tbody.innerHTML = _prRates.map((s, i) => {
-    const roleLabel = s.role === 'admin' ? 'Admin' : (s.teacherType === 'subject_teacher' ? 'Subject Teacher' : 'Class Teacher');
-    return `<tr data-staff="${s.staffId}">
-      <td>${i + 1}</td>
-      <td>${escapeHtml(s.name)}</td>
-      <td style="font-size:11px;color:var(--text-3);">${roleLabel}</td>
-      <td><input type="number" class="pr-base" value="${s.baseSalary}" style="width:100px;border:1px solid var(--border);border-radius:4px;padding:3px 6px;font-size:11px;" oninput="prRecalc('${s.staffId}')"/></td>
-      <td><input type="number" class="pr-allow" value="${s.allowances}" style="width:90px;border:1px solid var(--border);border-radius:4px;padding:3px 6px;font-size:11px;" oninput="prRecalc('${s.staffId}')"/></td>
-      <td><input type="number" class="pr-ded" value="${s.deductions}" style="width:90px;border:1px solid var(--border);border-radius:4px;padding:3px 6px;font-size:11px;" oninput="prRecalc('${s.staffId}')"/></td>
-      <td class="pr-net" style="font-weight:700;">${finMoney(s.baseSalary + s.allowances - s.deductions)}</td>
-      <td><button class="bs-toggle-btn" style="padding:4px 10px;font-size:11px;" onclick="prSave('${s.staffId}')">Save</button></td>
-    </tr>`;
-  }).join('');
-}
-function prRecalc(staffId) {
-  const row = document.querySelector(`#pr-tbody tr[data-staff="${staffId}"]`);
-  if (!row) return;
-  const base = Number(row.querySelector('.pr-base').value) || 0;
-  const allow = Number(row.querySelector('.pr-allow').value) || 0;
-  const ded = Number(row.querySelector('.pr-ded').value) || 0;
-  row.querySelector('.pr-net').textContent = finMoney(base + allow - ded);
-}
-async function prSave(staffId) {
-  const row = document.querySelector(`#pr-tbody tr[data-staff="${staffId}"]`);
-  if (!row) return;
-  const baseSalary = Number(row.querySelector('.pr-base').value) || 0;
-  const allowances = Number(row.querySelector('.pr-allow').value) || 0;
-  const deductions = Number(row.querySelector('.pr-ded').value) || 0;
-  try {
-    await apiFetch('/api/admin/payroll/rates', {
-      method: 'POST',
-      body: JSON.stringify({ staffId, baseSalary, allowances, deductions }),
-    });
-    showToast('Pay rate saved');
-  } catch (err) { showToast(err.message || 'Failed to save pay rate'); }
-}
-function switchPrTab(view, btn) {
-  ['scale', 'positions', 'contracts', 'paye'].forEach(function (v) {
-    var el = document.getElementById('pr-view-' + v);
-    if (el) el.style.display = 'none';
-    var tb = document.getElementById('pr-tab-' + v);
-    if (tb) { tb.style.borderBottomColor = 'transparent'; tb.style.color = 'var(--text-2)'; }
-  });
-  var active = document.getElementById('pr-view-' + view);
-  if (active) active.style.display = '';
-  if (btn) { btn.style.borderBottomColor = '#2563eb'; btn.style.color = '#2563eb'; }
-}
-
-// ── STAFF LOANS & ADVANCES ──
-let _slData = [];
-async function slInit() {
-  switchSlTab('loans', document.querySelector('.sl-tab'));
-  document.getElementById('sl-tbody').innerHTML = '<tr><td colspan="9" style="padding:32px;text-align:center;color:var(--text-3);">Loading…</td></tr>';
-  try {
-    const data = await apiFetch('/api/admin/payroll/loans');
-    _slData = data.loans || [];
-  } catch (err) {
-    _slData = [];
-    showToast(err.message || 'Failed to load loans');
-  }
-  slRenderTable();
-}
-function switchSlTab(view, btn) {
-  ['loans', 'settings'].forEach(function (v) {
-    var el = document.getElementById('sl-view-' + v);
-    if (el) el.style.display = 'none';
-  });
-  document.querySelectorAll('.sl-tab').forEach(function (t) {
-    t.style.borderBottomColor = 'transparent'; t.style.color = 'var(--text-2)';
-  });
-  var el = document.getElementById('sl-view-' + view);
-  if (el) el.style.display = '';
-  if (btn) { btn.style.borderBottomColor = '#2563eb'; btn.style.color = '#2563eb'; }
-}
-function slRenderTable() {
-  const statusFilter = (document.getElementById('sl-status') || {}).value || '';
-  const typeFilter = (document.getElementById('sl-type') || {}).value || '';
-  const rows = _slData.filter(l => (!statusFilter || l.repaymentStatus === statusFilter) && (!typeFilter || l.loanType === typeFilter));
-  const tbody = document.getElementById('sl-tbody');
-  if (!rows.length) {
-    tbody.innerHTML = '<tr><td colspan="9" style="padding:32px;text-align:center;color:var(--text-3);">No data available in table</td></tr>';
-  } else {
-    tbody.innerHTML = rows.map((l, i) => {
-      const nextStatus = l.repaymentStatus === 'outstanding' ? 'repaying' : (l.repaymentStatus === 'repaying' ? 'repaid' : null);
-      const actionBtn = nextStatus
-        ? `<button class="bs-toggle-btn" style="padding:4px 10px;font-size:10px;" onclick="slAdvanceStatus(${l.id},'${nextStatus}')">Mark ${nextStatus === 'repaying' ? 'Repaying' : 'Repaid'}</button>`
-        : '—';
-      return `<tr><td>${i + 1}</td><td>${escapeHtml(l.name)}</td><td style="text-transform:capitalize;">${escapeHtml(l.loanType)}</td><td>${finMoney(l.amount)}</td><td>${finMoney(l.monthlyDeduction)}</td><td style="max-width:200px;font-size:11px;color:var(--text-2);">${escapeHtml(l.reason || '—')}</td><td>${finStatusPill(l.repaymentStatus)}</td><td>${new Date(l.issuedAt).toLocaleDateString()}</td><td>${actionBtn}</td></tr>`;
-    }).join('');
-  }
-  document.getElementById('sl-showing').textContent = `Showing ${rows.length} of ${_slData.length} entries`;
-}
-function slClear() {
-  document.getElementById('sl-status').value = '';
-  document.getElementById('sl-type').value = '';
-  slRenderTable();
-}
-function slOpenModal() {
-  document.getElementById('sl-form-staff').innerHTML = finStaffOptions();
-  document.getElementById('sl-form-type').value = 'loan';
-  ['sl-form-amount', 'sl-form-deduction', 'sl-form-reason'].forEach(id => document.getElementById(id).value = '');
-  document.getElementById('sl-modal').style.display = 'flex';
-}
-function slCloseModal() { document.getElementById('sl-modal').style.display = 'none'; }
-async function slSubmit() {
-  const staffId = document.getElementById('sl-form-staff').value;
-  const amount = Number(document.getElementById('sl-form-amount').value);
-  if (!staffId || !amount || amount <= 0) { showToast('Staff member and a positive amount are required'); return; }
-  try {
-    await apiFetch('/api/admin/payroll/loans', {
-      method: 'POST',
-      body: JSON.stringify({
-        staffId,
-        loanType: document.getElementById('sl-form-type').value,
-        amount,
-        monthlyDeduction: Number(document.getElementById('sl-form-deduction').value) || 0,
-        reason: document.getElementById('sl-form-reason').value.trim(),
-      }),
-    });
-    slCloseModal();
-    showToast('Loan recorded');
-    slInit();
-  } catch (err) { showToast(err.message || 'Failed to record loan'); }
-}
-async function slAdvanceStatus(id, status) {
-  try {
-    await apiFetch(`/api/admin/payroll/loans/${id}/status`, { method: 'POST', body: JSON.stringify({ status }) });
-    showToast('Loan status updated');
-    slInit();
-  } catch (err) { showToast(err.message || 'Failed to update status'); }
-}
-
 // ── MOBILE SIDEBAR TOGGLE ──
+// The whole menu (and its submenus) shows the moment it opens: no item-by-item flow-in
 function mobStaggerItems(sidebar) {
-  var els = Array.from(sidebar.querySelectorAll('.sidebar-logo,.user-pill,.admin-quick-search,.rail-item,.sub-nav-item'));
-  els.forEach(function(el) { el.style.opacity = '0'; el.style.animation = 'none'; });
-  els.forEach(function(el, i) {
-    el.style.animation = 'mobNavIn 0.38s cubic-bezier(0.4,0,0.2,1) ' + (120 + i * 48) + 'ms both';
-  });
+  mobClearStagger(sidebar);
 }
 function mobClearStagger(sidebar) {
   sidebar.querySelectorAll('.sidebar-logo,.user-pill,.admin-quick-search,.rail-item,.sub-nav-item').forEach(function(el) {
@@ -7988,1249 +6962,116 @@ document.addEventListener('click', function(e) {
   if (leafLink) setTimeout(mobCloseSidebar, 180);
 });
 
-// ══════════════════════════════════════════════════════════════════════
-// FINANCE: STORE & INVENTORY / ACCOUNTING
-// Self-contained module for the Finance > Store & Inventory and
-// Finance > Accounting sidebar sections. Fetches/renders/saves against
-// the /api/admin/store/* and /api/admin/acct/* routes in server.js.
-// Kept namespaced (state.fin / state.pos / state.je, fin*-prefixed
-// functions) so it doesn't collide with the Fees/Payroll finance work
-// landing in sibling branches.
-// ══════════════════════════════════════════════════════════════════════
-
-state.fin = {
-  categories: [], products: [], orders: [], requisitions: [], settings: {},
-  banners: [], sections: [], storefront: null,
-  accounts: [], journalEntries: [], contacts: [], bills: [],
-  budgets: [], bankTxns: [], taxRecords: [], stockMovements: [],
-};
-state.pos = { cart: [] };
-state.je = { lines: [] };
-
-function finMoney(n) {
-  const num = Number(n) || 0;
-  return num.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+// ── SIGNATURES (Result Settings → Signatures) ──
+// The Head of School's and every class teacher's signature, as printed on the
+// result sheets. Each can be drawn on screen or taken from a photo.
+function sigsClassTeachers() {
+  const setup = state.setup || {};
+  const classes = new Map();
+  const add = (id, label) => { if (!id) return; if (!classes.has(id)) classes.set(id, new Set()); classes.get(id).add(label); };
+  (setup.assignments || []).filter(a => a.teacherType === 'class_teacher').forEach(a => add(a.teacherId, a.classLabel || a.classCode));
+  (setup.classArms || []).filter(a => a.formTeacherId).forEach(a => add(a.formTeacherId, `${a.classLabel} ${a.name}`));
+  return (setup.teachers || []).filter(t => classes.has(t.id))
+    .map(t => ({ ...t, classes: [...classes.get(t.id)].sort() }))
+    .sort((a, b) => a.name.localeCompare(b.name));
 }
 
-// ── Generic CRUD modal ──
-const finModalState = { fields: [], onSubmit: null };
-
-function finFieldHtml(f, val) {
-  const id = `fm-${f.key}`;
-  const span = f.full ? 'grid-column:1 / -1;' : '';
-  if (f.type === 'select') {
-    const opts = (f.options || []).map(o => `<option value="${escapeHtml(o.value)}" ${String(o.value) === String(val) ? 'selected' : ''}>${escapeHtml(o.label)}</option>`).join('');
-    return `<div style="${span}"><label class="field-label">${escapeHtml(f.label)}</label><select class="ctrl-select" id="${id}" style="width:100%;" ${f.disabled ? 'disabled' : ''}>${f.placeholder ? `<option value="">${escapeHtml(f.placeholder)}</option>` : ''}${opts}</select></div>`;
-  }
-  if (f.type === 'textarea') {
-    return `<div style="${span}"><label class="field-label">${escapeHtml(f.label)}</label><textarea class="field-input" id="${id}" rows="3" style="width:100%;resize:vertical;">${escapeHtml(val || '')}</textarea></div>`;
-  }
-  if (f.type === 'checkbox') {
-    return `<div style="${span}display:flex;align-items:center;gap:8px;padding-top:18px;"><input type="checkbox" id="${id}" ${val ? 'checked' : ''}> <label class="field-label" style="margin:0;" for="${id}">${escapeHtml(f.label)}</label></div>`;
-  }
-  return `<div style="${span}"><label class="field-label">${escapeHtml(f.label)}</label><input class="field-input" id="${id}" type="${f.type || 'text'}" ${f.step !== undefined ? `step="${f.step}"` : ''} ${f.min !== undefined ? `min="${f.min}"` : ''} value="${escapeHtml(val ?? '')}" placeholder="${escapeHtml(f.placeholder || '')}" style="width:100%;" ${f.disabled ? 'disabled' : ''}></div>`;
+function sigsInit() {
+  const root = document.getElementById('sigs-root');
+  if (!root || !state.setup) return;
+  const settings = state.setup.settings || {};
+  const teachers = sigsClassTeachers();
+  const signed = teachers.filter(t => t.signaturePath).length;
+  const thumb = path => path ? `<img class="sigs-thumb" src="/${escapeHtml(path)}" alt="Signature">` : '<span class="sigs-none">Not added yet</span>';
+  root.innerHTML = `
+    <div class="card"><div class="card-head"><span class="card-title">Head of School</span></div><div class="card-body">
+      <div class="sigs-head">
+        <div class="en-field"><label class="field-label">Name (as printed on result sheets)</label>
+          <div class="sigs-name"><input class="field-input" id="sigs-head-name" value="${escapeHtml(settings.headOfSchoolName || '')}"><button class="btn-outline" onclick="sigsSaveHeadName(this)">Save Name</button></div></div>
+        <div class="sigs-current">${thumb(settings.headSignaturePath)}</div>
+        <div class="sigs-actions">
+          <button class="post-btn" onclick="sigsOpen('head')">${settings.headSignaturePath ? 'Change Signature' : 'Add Signature'}</button>
+          ${settings.headSignaturePath ? '<button class="del-btn" onclick="sigsRemove(\'head\')">Remove</button>' : ''}
+        </div>
+      </div>
+    </div></div>
+    <div class="card" style="margin-top:16px;"><div class="card-head"><span class="card-title">Class Teachers (Form Teachers)</span><span class="chip-green">${signed} of ${teachers.length} signed</span></div><div class="card-body">
+      <div class="en-hint" style="margin-bottom:10px;">A class teacher's signature prints as the Form Teacher's signature on their class's result sheets. Class teachers can also add their own in the Teacher Portal under <strong>Settings → My Signature</strong>.</div>
+      ${teachers.length ? `<div class="sr-table-wrap"><table class="data-table"><thead><tr><th>Class Teacher</th><th>Class(es)</th><th>Signature</th><th></th></tr></thead><tbody>
+        ${teachers.map(t => `<tr>
+          <td><strong>${escapeHtml(t.name)}</strong><div class="en-hint">${escapeHtml(t.id)}</div></td>
+          <td>${t.classes.map(escapeHtml).join(', ')}</td>
+          <td>${thumb(t.signaturePath)}</td>
+          <td class="sigs-row-actions"><button class="post-btn btn-sm" onclick="sigsOpen('teacher', ${jsArg(t.id)})">${t.signaturePath ? 'Change' : 'Add Signature'}</button>
+            ${t.signaturePath ? `<button class="del-btn btn-sm" onclick="sigsRemove('teacher', ${jsArg(t.id)})">Remove</button>` : ''}</td>
+        </tr>`).join('')}
+      </tbody></table></div>` : '<div class="sr-empty">No class teachers yet. Make a teacher a class teacher under Result Settings → Setup (Assign Teachers), or set a class arm\'s form teacher.</div>'}
+    </div></div>`;
 }
 
-function openFinModal({ title, fields, values = {}, onSubmit, saveLabel }) {
-  finModalState.fields = fields;
-  finModalState.onSubmit = onSubmit;
-  document.getElementById('fin-modal-title').textContent = title;
-  document.getElementById('fin-modal-save').textContent = saveLabel || 'Save';
-  document.getElementById('fin-modal-body').innerHTML = fields.map(f => finFieldHtml(f, values[f.key])).join('');
-  document.getElementById('fin-modal').style.display = 'flex';
+function sigsOpen(kind, teacherId = '') {
+  const t = kind === 'teacher' ? (state.setup.teachers || []).find(x => x.id === teacherId) : null;
+  const current = kind === 'head' ? state.setup.settings?.headSignaturePath : t?.signaturePath;
+  const modal = document.createElement('div');
+  modal.className = 'en-modal';
+  modal.id = 'sigs-modal';
+  modal.style.display = 'flex';
+  modal.innerHTML = `<div class="en-modal-box"><div class="en-modal-head"><span>Signature — ${escapeHtml(kind === 'head' ? 'Head of School' : t?.name || teacherId)}</span><button class="en-x" onclick="sigsClose()">&times;</button></div>
+    <div class="en-modal-body">
+      <div class="sig-box">
+        <div class="sig-current"><span>Current signature:</span>${current ? `<img src="/${escapeHtml(current)}" alt="">` : '<em>none yet</em>'}</div>
+        <div class="sig-pad-wrap"><canvas id="sigm-pad" class="sig-pad" width="600" height="180"></canvas><div class="sig-pad-line"></div><div class="sig-hint" id="sigm-hint">Sign here with a finger, stylus or mouse</div></div>
+        <div class="sig-actions">
+          <button type="button" class="btn-outline" onclick="sigClear()">Clear</button>
+          <label class="btn-outline">Upload a photo instead<input type="file" accept="image/*" hidden onchange="sigFromFile(this)"></label>
+        </div>
+      </div>
+    </div>
+    <div class="en-modal-foot"><button class="btn-outline" onclick="sigsClose()">Cancel</button><button class="post-btn" onclick="sigsSave(this, ${jsArg(kind)}, ${jsArg(teacherId)})">Save Signature</button></div></div>`;
+  document.body.appendChild(modal);
+  sigInit('sigm-pad', 'sigm-hint');
 }
 
-function closeFinModal() {
-  document.getElementById('fin-modal').style.display = 'none';
+function sigsClose() {
+  document.getElementById('sigs-modal')?.remove();
+  sigInit(); // hand the pad back to the Profile page's own box
 }
 
-async function submitFinModal() {
-  const values = {};
-  finModalState.fields.forEach(f => {
-    const el = document.getElementById(`fm-${f.key}`);
-    if (!el) return;
-    if (f.type === 'checkbox') values[f.key] = el.checked;
-    else if (f.type === 'number') values[f.key] = el.value === '' ? null : Number(el.value);
-    else values[f.key] = el.value;
-  });
+async function sigsSave(btn, kind, teacherId) {
+  if (!sigPad.dirty) return showToast('Sign in the box (or upload a photo of the signature) first');
+  const dataUrl = sigToDataUrl();
+  if (!dataUrl) return showToast('The box looks empty — sign again');
+  btn.disabled = true;
   try {
-    await finModalState.onSubmit(values);
-    closeFinModal();
+    const data = await apiFetch('/api/admin/signatures', { method: 'POST', body: JSON.stringify({ role: kind, teacherId, dataUrl }) });
+    state.setup = data.setup;
+    sigsClose();
+    sigsInit();
+    showToast('Signature saved');
   } catch (err) {
     showToast(err.message);
+  } finally {
+    btn.disabled = false;
   }
 }
 
-// ── STORE: CATEGORIES ──
-async function finLoadCategories() {
-  const data = await apiFetch('/api/admin/store/categories');
-  state.fin.categories = data.categories;
-}
-
-async function finCategoriesInit() {
+async function sigsRemove(kind, teacherId = '') {
+  if (!await uiConfirm('Remove this signature? It will no longer print on result sheets.')) return;
   try {
-    await finLoadCategories();
-    finCategoriesRender();
+    const data = await apiFetch('/api/admin/signatures', { method: 'POST', body: JSON.stringify({ role: kind, teacherId, remove: true }) });
+    state.setup = data.setup;
+    sigsInit();
+    showToast('Signature removed');
   } catch (err) { showToast(err.message); }
 }
 
-function finCategoriesRender() {
-  const tbody = document.getElementById('cat-tbody');
-  if (!tbody) return;
-  const rows = state.fin.categories;
-  if (!rows.length) {
-    tbody.innerHTML = '<tr><td colspan="5" style="padding:18px;color:var(--text-3);">No categories yet.</td></tr>';
-    return;
-  }
-  tbody.innerHTML = rows.map((c, i) => `
-    <tr>
-      <td>${i + 1}</td>
-      <td><strong>${escapeHtml(c.name)}</strong></td>
-      <td>${escapeHtml(c.description || '-')}</td>
-      <td>${c.productCount}</td>
-      <td><button class="ann-del" style="color:var(--red);" onclick="finDeleteCategory(${c.id})">Delete</button></td>
-    </tr>`).join('');
-}
-
-async function finSaveCategory() {
-  const name = document.getElementById('cat-new-name').value.trim();
-  const description = document.getElementById('cat-new-description').value.trim();
-  if (!name) return showToast('Category name is required');
+async function sigsSaveHeadName(btn) {
+  const headName = document.getElementById('sigs-head-name').value.trim();
+  if (!headName) return showToast('Enter the Head of School\'s name');
+  btn.disabled = true;
   try {
-    await apiFetch('/api/admin/store/categories', { method: 'POST', body: JSON.stringify({ name, description }) });
-    document.getElementById('cat-new-name').value = '';
-    document.getElementById('cat-new-description').value = '';
-    await finLoadCategories();
-    finCategoriesRender();
-    showToast('Category added');
-  } catch (err) { showToast(err.message); }
-}
-
-async function finDeleteCategory(id) {
-  if (!confirm('Delete this category?')) return;
-  try {
-    await apiFetch(`/api/admin/store/categories/${id}`, { method: 'DELETE' });
-    await finLoadCategories();
-    finCategoriesRender();
-    showToast('Category deleted');
-  } catch (err) { showToast(err.message); }
-}
-
-// ── STORE: PRODUCTS ──
-async function finLoadProducts() {
-  const data = await apiFetch('/api/admin/store/products');
-  state.fin.products = data.products;
-}
-
-async function finProductsInit() {
-  try {
-    await Promise.all([finLoadCategories(), finLoadProducts()]);
-    const filter = document.getElementById('prod-category-filter');
-    if (filter) {
-      filter.innerHTML = '<option value="">All Categories</option>' + state.fin.categories.map(c => `<option value="${c.id}">${escapeHtml(c.name)}</option>`).join('');
-    }
-    finProductsRender();
-  } catch (err) { showToast(err.message); }
-}
-
-function finProductsRender() {
-  const tbody = document.getElementById('prod-tbody');
-  if (!tbody) return;
-  const catFilter = document.getElementById('prod-category-filter')?.value || '';
-  const search = (document.getElementById('prod-search')?.value || '').toLowerCase();
-  const rows = state.fin.products.filter(p => {
-    if (catFilter && String(p.categoryId) !== catFilter) return false;
-    if (search && !`${p.name} ${p.sku || ''}`.toLowerCase().includes(search)) return false;
-    return true;
-  });
-  if (!rows.length) {
-    tbody.innerHTML = '<tr><td colspan="9" style="padding:18px;color:var(--text-3);">No products found.</td></tr>';
-    return;
-  }
-  tbody.innerHTML = rows.map((p, i) => `
-    <tr>
-      <td>${i + 1}</td>
-      <td><strong>${escapeHtml(p.name)}</strong></td>
-      <td>${escapeHtml(p.sku || '-')}</td>
-      <td>${escapeHtml(p.categoryName || '-')}</td>
-      <td>${finMoney(p.price)}</td>
-      <td>${finMoney(p.cost)}</td>
-      <td>${p.stockQty} ${p.lowStock ? '<span style="color:var(--red);font-weight:700;font-size:10px;">LOW</span>' : ''}</td>
-      <td>${p.isActive ? '<span style="color:var(--green,#16a34a);">Active</span>' : '<span style="color:var(--text-3);">Inactive</span>'}</td>
-      <td>
-        <button class="post-btn" style="padding:6px 10px;" onclick="finOpenProductModal(${p.id})">Edit</button>
-        <button class="ann-del" style="color:var(--red);margin-left:6px;" onclick="finDeleteProduct(${p.id})">Delete</button>
-      </td>
-    </tr>`).join('');
-}
-
-function finOpenProductModal(id) {
-  const product = id ? state.fin.products.find(p => p.id === id) : null;
-  openFinModal({
-    title: product ? `Edit Product - ${product.name}` : 'Add Product',
-    fields: [
-      { key: 'name', label: 'Product Name', full: true },
-      { key: 'sku', label: 'SKU' },
-      { key: 'categoryId', label: 'Category', type: 'select', placeholder: 'No Category', options: state.fin.categories.map(c => ({ value: c.id, label: c.name })) },
-      { key: 'price', label: 'Selling Price', type: 'number', step: '0.01', min: 0 },
-      { key: 'cost', label: 'Cost Price', type: 'number', step: '0.01', min: 0 },
-      { key: 'unit', label: 'Unit', placeholder: 'piece' },
-      ...(product ? [] : [{ key: 'stockQty', label: 'Opening Stock', type: 'number', min: 0 }]),
-      { key: 'reorderLevel', label: 'Reorder Level', type: 'number', min: 0 },
-      { key: 'isActive', label: 'Active', type: 'checkbox' },
-    ],
-    values: product ? { ...product } : { unit: 'piece', reorderLevel: 5, isActive: true },
-    onSubmit: async (values) => {
-      const payload = {
-        name: values.name, sku: values.sku, categoryId: values.categoryId || null,
-        price: values.price, cost: values.cost, unit: values.unit,
-        reorderLevel: values.reorderLevel, isActive: values.isActive,
-      };
-      if (!product) payload.stockQty = values.stockQty;
-      const url = product ? `/api/admin/store/products/${product.id}` : '/api/admin/store/products';
-      await apiFetch(url, { method: product ? 'PUT' : 'POST', body: JSON.stringify(payload) });
-      await finLoadProducts();
-      finProductsRender();
-      showToast(`Product ${product ? 'updated' : 'added'}`);
-    },
-  });
-}
-
-async function finDeleteProduct(id) {
-  if (!confirm('Delete this product?')) return;
-  try {
-    await apiFetch(`/api/admin/store/products/${id}`, { method: 'DELETE' });
-    await finLoadProducts();
-    finProductsRender();
-    showToast('Product deleted');
-  } catch (err) { showToast(err.message); }
-}
-
-// ── STORE: INVENTORY & SUPPLY ──
-async function finInventoryInit() {
-  try {
-    await finLoadProducts();
-    const data = await apiFetch('/api/admin/store/stock-movements');
-    state.fin.stockMovements = data.movements;
-    finInventoryRender();
-  } catch (err) { showToast(err.message); }
-}
-
-function finInventoryRender() {
-  const tbody = document.getElementById('inv-tbody');
-  if (tbody) {
-    const lowOnly = document.getElementById('inv-low-only')?.checked;
-    const search = (document.getElementById('inv-search')?.value || '').toLowerCase();
-    const rows = state.fin.products.filter(p => {
-      if (lowOnly && !p.lowStock) return false;
-      if (search && !p.name.toLowerCase().includes(search)) return false;
-      return true;
-    });
-    tbody.innerHTML = rows.length ? rows.map((p, i) => `
-      <tr>
-        <td>${i + 1}</td>
-        <td>${escapeHtml(p.name)}</td>
-        <td>${p.stockQty}</td>
-        <td>${p.reorderLevel}</td>
-        <td>${p.lowStock ? '<span style="color:var(--red);font-weight:700;">Low Stock</span>' : '<span style="color:var(--green,#16a34a);">OK</span>'}</td>
-        <td><button class="post-btn" style="padding:6px 10px;" onclick="finOpenStockAdjustModal(${p.id})">Adjust Stock</button></td>
-      </tr>`).join('') : '<tr><td colspan="6" style="padding:18px;color:var(--text-3);">No products found.</td></tr>';
-  }
-  const mv = document.getElementById('inv-movements-tbody');
-  if (mv) {
-    mv.innerHTML = state.fin.stockMovements.length ? state.fin.stockMovements.map(m => `
-      <tr>
-        <td>${new Date(m.createdAt).toLocaleString()}</td>
-        <td>${escapeHtml(m.productName)}</td>
-        <td style="color:${m.changeQty < 0 ? 'var(--red)' : 'var(--green,#16a34a)'};font-weight:700;">${m.changeQty > 0 ? '+' : ''}${m.changeQty}</td>
-        <td>${escapeHtml(m.reason || '-')}</td>
-      </tr>`).join('') : '<tr><td colspan="4" style="padding:18px;color:var(--text-3);">No stock movements yet.</td></tr>';
-  }
-}
-
-function finOpenStockAdjustModal(productId) {
-  const product = state.fin.products.find(p => p.id === productId);
-  if (!product) return;
-  openFinModal({
-    title: `Adjust Stock - ${product.name} (current: ${product.stockQty})`,
-    fields: [
-      { key: 'delta', label: 'Quantity Change (use negative to remove)', type: 'number', full: true },
-      { key: 'reason', label: 'Reason', full: true, placeholder: 'e.g. New delivery, damaged stock, stock count correction' },
-    ],
-    values: { delta: '', reason: '' },
-    onSubmit: async (values) => {
-      await apiFetch(`/api/admin/store/products/${productId}/stock-adjust`, { method: 'POST', body: JSON.stringify(values) });
-      await finInventoryInit();
-      finProductsRender();
-      showToast('Stock adjusted');
-    },
-  });
-}
-
-// ── STORE: ORDERS & SALES ──
-async function finLoadOrders() {
-  const data = await apiFetch('/api/admin/store/orders');
-  state.fin.orders = data.orders;
-}
-
-async function finOrdersInit() {
-  try {
-    await finLoadOrders();
-    finOrdersRender();
-  } catch (err) { showToast(err.message); }
-}
-
-function finOrdersRender() {
-  const tbody = document.getElementById('os-tbody');
-  if (!tbody) return;
-  const search = (document.getElementById('os-search')?.value || '').toLowerCase();
-  const rows = state.fin.orders.filter(o => !search || `${o.orderNo} ${o.customerName || ''}`.toLowerCase().includes(search));
-  if (!rows.length) {
-    tbody.innerHTML = '<tr><td colspan="9" style="padding:18px;color:var(--text-3);">No orders yet.</td></tr>';
-    return;
-  }
-  tbody.innerHTML = rows.map(o => `
-    <tr>
-      <td>${escapeHtml(o.orderNo)}</td>
-      <td>${new Date(o.createdAt).toLocaleDateString()}</td>
-      <td>${escapeHtml(o.customerName || '-')}</td>
-      <td>${escapeHtml(o.channel)}</td>
-      <td>${o.itemCount}</td>
-      <td>${finMoney(o.total)}</td>
-      <td>${escapeHtml(o.paymentMethod || '-')}</td>
-      <td>${escapeHtml(o.status)}</td>
-      <td><button class="post-btn" style="padding:6px 10px;" onclick="finViewOrder(${o.id})">View</button></td>
-    </tr>`).join('');
-}
-
-async function finViewOrder(id) {
-  try {
-    const data = await apiFetch(`/api/admin/store/orders/${id}`);
-    const lines = data.items.map(it => `${it.qty} x ${it.productName} @ ${finMoney(it.unitPrice)} = ${finMoney(it.lineTotal)}`).join('\n');
-    alert(`Order ${data.order.orderNo}\nCustomer: ${data.order.customerName || '-'}\nDate: ${new Date(data.order.createdAt).toLocaleString()}\n\n${lines}\n\nSubtotal: ${finMoney(data.order.subtotal)}\nDiscount: ${finMoney(data.order.discount)}\nTotal: ${finMoney(data.order.total)}`);
-  } catch (err) { showToast(err.message); }
-}
-
-// ── STORE: POS TERMINAL ──
-async function finPosInit() {
-  try {
-    await finLoadProducts();
-    state.pos.cart = [];
-    document.getElementById('pos-customer-name').value = '';
-    document.getElementById('pos-discount').value = 0;
-    finPosRenderProducts();
-    finPosRenderCart();
-  } catch (err) { showToast(err.message); }
-}
-
-function finPosRenderProducts() {
-  const grid = document.getElementById('pos-products-grid');
-  if (!grid) return;
-  const search = (document.getElementById('pos-search')?.value || '').toLowerCase();
-  const rows = state.fin.products.filter(p => p.isActive && (!search || `${p.name} ${p.sku || ''}`.toLowerCase().includes(search)));
-  grid.innerHTML = rows.length ? rows.map(p => `
-    <div style="border:1px solid var(--border);border-radius:8px;padding:10px;cursor:pointer;${p.stockQty <= 0 ? 'opacity:.5;pointer-events:none;' : ''}" onclick="finPosAddToCart(${p.id})">
-      <div style="font-weight:700;font-size:12px;margin-bottom:4px;">${escapeHtml(p.name)}</div>
-      <div style="font-size:11px;color:var(--text-3);margin-bottom:4px;">${escapeHtml(p.sku || '')}</div>
-      <div style="font-size:13px;font-weight:700;color:var(--blue,#2563eb);">${finMoney(p.price)}</div>
-      <div style="font-size:10px;color:var(--text-3);">Stock: ${p.stockQty}</div>
-    </div>`).join('') : '<div style="padding:20px;color:var(--text-3);grid-column:1 / -1;">No products found.</div>';
-}
-
-function finPosAddToCart(productId) {
-  const product = state.fin.products.find(p => p.id === productId);
-  if (!product) return;
-  const existing = state.pos.cart.find(c => c.productId === productId);
-  const currentQty = existing ? existing.qty : 0;
-  if (currentQty + 1 > product.stockQty) return showToast(`Only ${product.stockQty} in stock`);
-  if (existing) existing.qty += 1;
-  else state.pos.cart.push({ productId, name: product.name, price: product.price, qty: 1 });
-  finPosRenderCart();
-}
-
-function finPosSetQty(productId, qty) {
-  const product = state.fin.products.find(p => p.id === productId);
-  const item = state.pos.cart.find(c => c.productId === productId);
-  if (!item) return;
-  qty = Math.max(0, Number(qty) || 0);
-  if (product && qty > product.stockQty) { showToast(`Only ${product.stockQty} in stock`); qty = product.stockQty; }
-  if (qty === 0) state.pos.cart = state.pos.cart.filter(c => c.productId !== productId);
-  else item.qty = qty;
-  finPosRenderCart();
-}
-
-function finPosRenderCart() {
-  const tbody = document.getElementById('pos-cart-tbody');
-  if (!tbody) return;
-  if (!state.pos.cart.length) {
-    tbody.innerHTML = '<tr><td colspan="4" style="padding:14px;color:var(--text-3);">Cart is empty</td></tr>';
-  } else {
-    tbody.innerHTML = state.pos.cart.map(c => `
-      <tr>
-        <td>${escapeHtml(c.name)}</td>
-        <td><input type="number" min="0" value="${c.qty}" style="width:56px;" onchange="finPosSetQty(${c.productId}, this.value)"></td>
-        <td>${finMoney(c.price * c.qty)}</td>
-        <td><button class="ann-del" style="color:var(--red);" onclick="finPosSetQty(${c.productId}, 0)">Remove</button></td>
-      </tr>`).join('');
-  }
-  const subtotal = state.pos.cart.reduce((s, c) => s + c.price * c.qty, 0);
-  const discount = Math.max(0, Number(document.getElementById('pos-discount')?.value) || 0);
-  const total = Math.max(0, subtotal - discount);
-  document.getElementById('pos-subtotal').textContent = finMoney(subtotal);
-  document.getElementById('pos-total').textContent = finMoney(total);
-}
-
-async function finPosCheckout() {
-  if (!state.pos.cart.length) return showToast('Cart is empty');
-  const payload = {
-    items: state.pos.cart.map(c => ({ productId: c.productId, qty: c.qty })),
-    customerName: document.getElementById('pos-customer-name').value.trim() || 'Walk-in Customer',
-    discount: Number(document.getElementById('pos-discount').value) || 0,
-    paymentMethod: document.getElementById('pos-payment-method').value,
-    channel: 'pos',
-  };
-  try {
-    const data = await apiFetch('/api/admin/store/orders', { method: 'POST', body: JSON.stringify(payload) });
-    showToast(`Sale recorded: ${data.orderNo}`);
-    state.pos.cart = [];
-    await finLoadProducts();
-    finPosRenderProducts();
-    finPosRenderCart();
-  } catch (err) { showToast(err.message); }
-}
-
-// ── STORE: INTERNAL REQUISITIONS ──
-async function finLoadRequisitions() {
-  const data = await apiFetch('/api/admin/store/requisitions');
-  state.fin.requisitions = data.requisitions;
-}
-
-async function finRequisitionsInit() {
-  try {
-    await finLoadRequisitions();
-    finRequisitionsRender();
-  } catch (err) { showToast(err.message); }
-}
-
-function finRequisitionsRender() {
-  const tbody = document.getElementById('req-tbody');
-  if (!tbody) return;
-  const statusFilter = document.getElementById('req-status-filter')?.value || '';
-  const rows = state.fin.requisitions.filter(r => !statusFilter || r.status === statusFilter);
-  if (!rows.length) {
-    tbody.innerHTML = '<tr><td colspan="7" style="padding:18px;color:var(--text-3);">No requisitions found.</td></tr>';
-    return;
-  }
-  const statusColor = { pending: 'var(--text-2)', approved: '#2563eb', rejected: 'var(--red)', fulfilled: 'var(--green,#16a34a)' };
-  tbody.innerHTML = rows.map((r, i) => `
-    <tr>
-      <td>${i + 1}</td>
-      <td>${escapeHtml(r.itemDescription)}</td>
-      <td>${r.quantity}</td>
-      <td>${escapeHtml(r.department || '-')}</td>
-      <td>${escapeHtml(r.requestedByName || r.requestedBy || '-')}</td>
-      <td style="color:${statusColor[r.status] || 'var(--text-2)'};font-weight:700;text-transform:capitalize;">${escapeHtml(r.status)}</td>
-      <td>
-        ${r.status === 'pending' ? `
-          <button class="post-btn" style="padding:6px 10px;" onclick="finSetRequisitionStatus(${r.id}, 'approved')">Approve</button>
-          <button class="ann-del" style="color:var(--red);margin-left:6px;" onclick="finSetRequisitionStatus(${r.id}, 'rejected')">Reject</button>
-        ` : ''}
-        ${r.status === 'approved' ? `<button class="post-btn" style="padding:6px 10px;" onclick="finSetRequisitionStatus(${r.id}, 'fulfilled')">Mark Fulfilled</button>` : ''}
-      </td>
-    </tr>`).join('');
-}
-
-function finOpenRequisitionModal() {
-  openFinModal({
-    title: 'New Requisition',
-    fields: [
-      { key: 'itemDescription', label: 'Item Description', full: true },
-      { key: 'quantity', label: 'Quantity', type: 'number', min: 1 },
-      { key: 'department', label: 'Department' },
-      { key: 'reason', label: 'Reason', full: true, type: 'textarea' },
-    ],
-    values: {},
-    onSubmit: async (values) => {
-      await apiFetch('/api/admin/store/requisitions', { method: 'POST', body: JSON.stringify(values) });
-      await finLoadRequisitions();
-      finRequisitionsRender();
-      showToast('Requisition submitted');
-    },
-  });
-}
-
-async function finSetRequisitionStatus(id, status) {
-  try {
-    await apiFetch(`/api/admin/store/requisitions/${id}`, { method: 'PUT', body: JSON.stringify({ status }) });
-    await finLoadRequisitions();
-    finRequisitionsRender();
-    showToast(`Requisition ${status}`);
-  } catch (err) { showToast(err.message); }
-}
-
-// ── STORE: SETTINGS ──
-async function finStoreSettingsInit() {
-  try {
-    const data = await apiFetch('/api/admin/store/settings');
-    state.fin.settings = data;
-    document.getElementById('ss-store-name').value = data.storeName;
-    document.getElementById('ss-currency').value = data.currency;
-    document.getElementById('ss-low-stock').value = data.lowStockThreshold;
-    document.getElementById('ss-tax-rate').value = data.taxRate;
-    document.getElementById('ss-contact-email').value = data.contactEmail;
-  } catch (err) { showToast(err.message); }
-}
-
-async function finSaveStoreSettings() {
-  const payload = {
-    storeName: document.getElementById('ss-store-name').value.trim(),
-    currency: document.getElementById('ss-currency').value.trim(),
-    lowStockThreshold: Number(document.getElementById('ss-low-stock').value) || 0,
-    taxRate: Number(document.getElementById('ss-tax-rate').value) || 0,
-    contactEmail: document.getElementById('ss-contact-email').value.trim(),
-  };
-  try {
-    await apiFetch('/api/admin/store/settings', { method: 'PUT', body: JSON.stringify(payload) });
-    showToast('Store settings saved');
-  } catch (err) { showToast(err.message); }
-}
-
-// ── STORE: BANNERS ──
-async function finLoadBanners() {
-  const data = await apiFetch('/api/admin/store/banners');
-  state.fin.banners = data.banners;
-}
-
-async function finBannersInit() {
-  try { await finLoadBanners(); finBannersRender(); } catch (err) { showToast(err.message); }
-}
-
-function finBannersRender() {
-  const tbody = document.getElementById('ban-tbody');
-  if (!tbody) return;
-  const rows = state.fin.banners;
-  tbody.innerHTML = rows.length ? rows.map((b, i) => `
-    <tr>
-      <td>${i + 1}</td>
-      <td><strong>${escapeHtml(b.title)}</strong></td>
-      <td>${escapeHtml(b.subtitle || '-')}</td>
-      <td>${b.sortOrder}</td>
-      <td>${b.isActive ? '<span style="color:var(--green,#16a34a);">Active</span>' : '<span style="color:var(--text-3);">Inactive</span>'}</td>
-      <td>
-        <button class="post-btn" style="padding:6px 10px;" onclick="finOpenBannerModal(${b.id})">Edit</button>
-        <button class="ann-del" style="color:var(--red);margin-left:6px;" onclick="finDeleteBanner(${b.id})">Delete</button>
-      </td>
-    </tr>`).join('') : '<tr><td colspan="6" style="padding:18px;color:var(--text-3);">No banners yet.</td></tr>';
-}
-
-function finOpenBannerModal(id) {
-  const banner = id ? state.fin.banners.find(b => b.id === id) : null;
-  openFinModal({
-    title: banner ? 'Edit Banner' : 'Add Banner',
-    fields: [
-      { key: 'title', label: 'Title', full: true },
-      { key: 'subtitle', label: 'Subtitle', full: true },
-      { key: 'imageUrl', label: 'Image URL', full: true },
-      { key: 'linkUrl', label: 'Link URL', full: true },
-      { key: 'sortOrder', label: 'Sort Order', type: 'number' },
-      { key: 'isActive', label: 'Active', type: 'checkbox' },
-    ],
-    values: banner || { sortOrder: 0, isActive: true },
-    onSubmit: async (values) => {
-      const url = banner ? `/api/admin/store/banners/${banner.id}` : '/api/admin/store/banners';
-      await apiFetch(url, { method: banner ? 'PUT' : 'POST', body: JSON.stringify(values) });
-      await finLoadBanners();
-      finBannersRender();
-      showToast(`Banner ${banner ? 'updated' : 'added'}`);
-    },
-  });
-}
-
-async function finDeleteBanner(id) {
-  if (!confirm('Delete this banner?')) return;
-  try {
-    await apiFetch(`/api/admin/store/banners/${id}`, { method: 'DELETE' });
-    await finLoadBanners();
-    finBannersRender();
-    showToast('Banner deleted');
-  } catch (err) { showToast(err.message); }
-}
-
-// ── STORE: HOMEPAGE SECTIONS ──
-async function finLoadSections() {
-  const data = await apiFetch('/api/admin/store/homepage-sections');
-  state.fin.sections = data.sections;
-}
-
-async function finSectionsInit() {
-  try { await finLoadSections(); finSectionsRender(); } catch (err) { showToast(err.message); }
-}
-
-function finSectionsRender() {
-  const tbody = document.getElementById('sec-tbody');
-  if (!tbody) return;
-  const rows = state.fin.sections;
-  tbody.innerHTML = rows.length ? rows.map((s, i) => `
-    <tr>
-      <td>${i + 1}</td>
-      <td><strong>${escapeHtml(s.title)}</strong></td>
-      <td>${escapeHtml(s.sectionType)}</td>
-      <td>${s.sortOrder}</td>
-      <td>${s.isActive ? '<span style="color:var(--green,#16a34a);">Active</span>' : '<span style="color:var(--text-3);">Inactive</span>'}</td>
-      <td>
-        <button class="post-btn" style="padding:6px 10px;" onclick="finOpenSectionModal(${s.id})">Edit</button>
-        <button class="ann-del" style="color:var(--red);margin-left:6px;" onclick="finDeleteSection(${s.id})">Delete</button>
-      </td>
-    </tr>`).join('') : '<tr><td colspan="6" style="padding:18px;color:var(--text-3);">No homepage sections yet.</td></tr>';
-}
-
-function finOpenSectionModal(id) {
-  const section = id ? state.fin.sections.find(s => s.id === id) : null;
-  openFinModal({
-    title: section ? 'Edit Section' : 'Add Section',
-    fields: [
-      { key: 'title', label: 'Title', full: true },
-      { key: 'sectionType', label: 'Type', placeholder: 'e.g. featured, promo, custom' },
-      { key: 'sortOrder', label: 'Sort Order', type: 'number' },
-      { key: 'content', label: 'Content', full: true, type: 'textarea' },
-      { key: 'isActive', label: 'Active', type: 'checkbox' },
-    ],
-    values: section || { sectionType: 'custom', sortOrder: 0, isActive: true },
-    onSubmit: async (values) => {
-      const url = section ? `/api/admin/store/homepage-sections/${section.id}` : '/api/admin/store/homepage-sections';
-      await apiFetch(url, { method: section ? 'PUT' : 'POST', body: JSON.stringify(values) });
-      await finLoadSections();
-      finSectionsRender();
-      showToast(`Section ${section ? 'updated' : 'added'}`);
-    },
-  });
-}
-
-async function finDeleteSection(id) {
-  if (!confirm('Delete this section?')) return;
-  try {
-    await apiFetch(`/api/admin/store/homepage-sections/${id}`, { method: 'DELETE' });
-    await finLoadSections();
-    finSectionsRender();
-    showToast('Section deleted');
-  } catch (err) { showToast(err.message); }
-}
-
-// ── STORE: VISIT STOREFRONT (live read-only preview) ──
-async function finVisitStorefrontInit() {
-  try {
-    state.fin.storefront = await apiFetch('/api/admin/store/storefront');
-    document.getElementById('vs-store-name').textContent = state.fin.storefront.storeName;
-    const catFilter = document.getElementById('vs-category-filter');
-    catFilter.innerHTML = '<option value="">All Categories</option>' + state.fin.storefront.categories.map(c => `<option value="${c.id}">${escapeHtml(c.name)}</option>`).join('');
-    const bannerCard = document.getElementById('vs-banner-card');
-    const bannerBody = document.getElementById('vs-banner-body');
-    if (state.fin.storefront.banners.length) {
-      bannerCard.style.display = '';
-      bannerBody.innerHTML = state.fin.storefront.banners.map(b => `<div style="margin-bottom:8px;"><div style="font-size:16px;font-weight:700;">${escapeHtml(b.title)}</div>${b.subtitle ? `<div style="font-size:12px;opacity:.9;">${escapeHtml(b.subtitle)}</div>` : ''}</div>`).join('');
-    } else {
-      bannerCard.style.display = 'none';
-    }
-    const sections = document.getElementById('vs-sections');
-    sections.innerHTML = state.fin.storefront.sections.map(s => `
-      <div style="margin-bottom:12px;padding:12px;border:1px solid var(--border);border-radius:8px;">
-        <div style="font-weight:700;font-size:13px;margin-bottom:4px;">${escapeHtml(s.title)}</div>
-        <div style="font-size:12px;color:var(--text-2);">${escapeHtml(s.content || '')}</div>
-      </div>`).join('');
-    finVisitStorefrontRender();
-  } catch (err) { showToast(err.message); }
-}
-
-function finVisitStorefrontRender() {
-  const grid = document.getElementById('vs-products-grid');
-  const empty = document.getElementById('vs-empty');
-  if (!grid || !state.fin.storefront) return;
-  const catFilter = document.getElementById('vs-category-filter')?.value || '';
-  const search = (document.getElementById('vs-search')?.value || '').toLowerCase();
-  const rows = state.fin.storefront.products.filter(p => {
-    if (catFilter && String(p.categoryId) !== catFilter) return false;
-    if (search && !p.name.toLowerCase().includes(search)) return false;
-    return true;
-  });
-  if (!rows.length) {
-    grid.style.display = 'none';
-    empty.style.display = '';
-    return;
-  }
-  grid.style.display = '';
-  empty.style.display = 'none';
-  grid.innerHTML = rows.map(p => `
-    <div style="border:1px solid var(--border);border-radius:8px;padding:12px;">
-      <div style="height:80px;background:var(--black-3,#1a1a1a);border-radius:6px;margin-bottom:8px;display:flex;align-items:center;justify-content:center;color:var(--text-3);font-size:10px;">${escapeHtml(p.categoryName || 'Product')}</div>
-      <div style="font-weight:700;font-size:12px;margin-bottom:4px;">${escapeHtml(p.name)}</div>
-      <div style="font-size:13px;font-weight:700;color:var(--blue,#2563eb);">${finMoney(p.price)}</div>
-      <div style="font-size:10px;color:var(--text-3);margin-top:2px;">${p.stockQty > 0 ? 'In stock' : 'Out of stock'}</div>
-    </div>`).join('');
-}
-
-// ── ACCOUNTING: CHART OF ACCOUNTS ──
-async function finLoadAccounts() {
-  const data = await apiFetch('/api/admin/acct/accounts');
-  state.fin.accounts = data.accounts;
-}
-
-async function finAccountsInit() {
-  try { await finLoadAccounts(); finAccountsRender(); } catch (err) { showToast(err.message); }
-}
-
-function finAccountsRender() {
-  const tbody = document.getElementById('coa-tbody');
-  if (!tbody) return;
-  const typeFilter = document.getElementById('coa-type-filter')?.value || '';
-  const search = (document.getElementById('coa-search')?.value || '').toLowerCase();
-  const rows = state.fin.accounts.filter(a => {
-    if (typeFilter && a.type !== typeFilter) return false;
-    if (search && !`${a.code} ${a.name}`.toLowerCase().includes(search)) return false;
-    return true;
-  });
-  tbody.innerHTML = rows.length ? rows.map(a => `
-    <tr>
-      <td>${escapeHtml(a.code)}</td>
-      <td><strong>${escapeHtml(a.name)}</strong></td>
-      <td style="text-transform:capitalize;">${escapeHtml(a.type)}</td>
-      <td style="text-transform:capitalize;">${escapeHtml(a.normalBalance)}</td>
-      <td>${a.isActive ? '<span style="color:var(--green,#16a34a);">Active</span>' : '<span style="color:var(--text-3);">Inactive</span>'}</td>
-      <td>
-        <button class="post-btn" style="padding:6px 10px;" onclick="finOpenAccountModal(${a.id})">Edit</button>
-        <button class="ann-del" style="color:var(--red);margin-left:6px;" onclick="finDeleteAccount(${a.id})">Delete</button>
-      </td>
-    </tr>`).join('') : '<tr><td colspan="6" style="padding:18px;color:var(--text-3);">No accounts found.</td></tr>';
-}
-
-const FIN_ACCOUNT_TYPES = [
-  { value: 'asset', label: 'Asset' },
-  { value: 'liability', label: 'Liability' },
-  { value: 'equity', label: 'Equity' },
-  { value: 'income', label: 'Income' },
-  { value: 'expense', label: 'Expense' },
-];
-
-function finOpenAccountModal(id) {
-  const account = id ? state.fin.accounts.find(a => a.id === id) : null;
-  openFinModal({
-    title: account ? `Edit Account - ${account.name}` : 'Add Account',
-    fields: [
-      { key: 'code', label: 'Account Code', disabled: !!account },
-      { key: 'name', label: 'Account Name' },
-      { key: 'type', label: 'Type', type: 'select', options: FIN_ACCOUNT_TYPES, disabled: !!account },
-      { key: 'normalBalance', label: 'Normal Balance', type: 'select', options: [{ value: 'debit', label: 'Debit' }, { value: 'credit', label: 'Credit' }], disabled: !!account },
-      { key: 'isActive', label: 'Active', type: 'checkbox' },
-    ],
-    values: account || { isActive: true },
-    onSubmit: async (values) => {
-      if (account) {
-        await apiFetch(`/api/admin/acct/accounts/${account.id}`, { method: 'PUT', body: JSON.stringify(values) });
-      } else {
-        await apiFetch('/api/admin/acct/accounts', { method: 'POST', body: JSON.stringify(values) });
-      }
-      await finLoadAccounts();
-      finAccountsRender();
-      showToast(`Account ${account ? 'updated' : 'added'}`);
-    },
-  });
-}
-
-async function finDeleteAccount(id) {
-  if (!confirm('Delete this account?')) return;
-  try {
-    await apiFetch(`/api/admin/acct/accounts/${id}`, { method: 'DELETE' });
-    await finLoadAccounts();
-    finAccountsRender();
-    showToast('Account deleted');
-  } catch (err) { showToast(err.message); }
-}
-
-// ── ACCOUNTING: JOURNAL ENTRIES ──
-async function finLoadJournalEntries() {
-  const data = await apiFetch('/api/admin/acct/journal-entries');
-  state.fin.journalEntries = data.entries;
-}
-
-async function finJournalInit() {
-  try {
-    await Promise.all([finLoadAccounts(), finLoadJournalEntries()]);
-    document.getElementById('je-date').value = new Date().toISOString().slice(0, 10);
-    document.getElementById('je-memo').value = '';
-    state.je.lines = [{ accountId: '', debit: '', credit: '', description: '' }, { accountId: '', debit: '', credit: '', description: '' }];
-    finRenderJournalLines();
-    finJournalEntriesRender();
-  } catch (err) { showToast(err.message); }
-}
-
-function finAccountOptionsHtml(selected) {
-  return '<option value="">Select Account</option>' + state.fin.accounts.map(a => `<option value="${a.id}" ${String(a.id) === String(selected) ? 'selected' : ''}>${escapeHtml(a.code)} - ${escapeHtml(a.name)}</option>`).join('');
-}
-
-function finAddJournalLine() {
-  state.je.lines.push({ accountId: '', debit: '', credit: '', description: '' });
-  finRenderJournalLines();
-}
-
-function finRemoveJournalLine(index) {
-  state.je.lines.splice(index, 1);
-  finRenderJournalLines();
-}
-
-function finUpdateJournalLine(index, key, value) {
-  state.je.lines[index][key] = value;
-  if (key === 'debit' && value) state.je.lines[index].credit = '';
-  if (key === 'credit' && value) state.je.lines[index].debit = '';
-  finRenderJournalLines(true);
-}
-
-function finRenderJournalLines(skipFullRerender) {
-  const tbody = document.getElementById('je-lines-tbody');
-  if (!tbody) return;
-  if (!skipFullRerender) {
-    tbody.innerHTML = state.je.lines.map((line, i) => `
-      <tr>
-        <td><select class="ctrl-select" style="width:100%;" onchange="finUpdateJournalLine(${i}, 'accountId', this.value)">${finAccountOptionsHtml(line.accountId)}</select></td>
-        <td><input class="field-input" style="width:100%;" value="${escapeHtml(line.description)}" onchange="finUpdateJournalLine(${i}, 'description', this.value)"></td>
-        <td><input class="field-input" type="number" min="0" step="0.01" style="width:100%;" value="${line.debit}" onchange="finUpdateJournalLine(${i}, 'debit', this.value)"></td>
-        <td><input class="field-input" type="number" min="0" step="0.01" style="width:100%;" value="${line.credit}" onchange="finUpdateJournalLine(${i}, 'credit', this.value)"></td>
-        <td>${state.je.lines.length > 2 ? `<button class="ann-del" style="color:var(--red);" onclick="finRemoveJournalLine(${i})">Remove</button>` : ''}</td>
-      </tr>`).join('');
-  }
-  const totalDebit = state.je.lines.reduce((s, l) => s + (Number(l.debit) || 0), 0);
-  const totalCredit = state.je.lines.reduce((s, l) => s + (Number(l.credit) || 0), 0);
-  document.getElementById('je-total-debit').textContent = finMoney(totalDebit);
-  document.getElementById('je-total-credit').textContent = finMoney(totalCredit);
-  const flag = document.getElementById('je-balance-flag');
-  const balanced = Math.abs(totalDebit - totalCredit) < 0.01 && totalDebit > 0;
-  flag.textContent = totalDebit === 0 && totalCredit === 0 ? '' : (balanced ? 'Balanced' : 'Not balanced');
-  flag.style.color = balanced ? 'var(--green,#16a34a)' : 'var(--red)';
-}
-
-async function finSaveJournalEntry() {
-  const date = document.getElementById('je-date').value;
-  const memo = document.getElementById('je-memo').value.trim();
-  const lines = state.je.lines
-    .filter(l => l.accountId && (Number(l.debit) > 0 || Number(l.credit) > 0))
-    .map(l => ({ accountId: Number(l.accountId), debit: Number(l.debit) || 0, credit: Number(l.credit) || 0, description: l.description }));
-  if (lines.length < 2) return showToast('A journal entry needs at least two complete lines');
-  try {
-    const data = await apiFetch('/api/admin/acct/journal-entries', { method: 'POST', body: JSON.stringify({ date, memo, lines }) });
-    showToast(`Journal entry posted: ${data.entryNo}`);
-    document.getElementById('je-memo').value = '';
-    state.je.lines = [{ accountId: '', debit: '', credit: '', description: '' }, { accountId: '', debit: '', credit: '', description: '' }];
-    finRenderJournalLines();
-    await finLoadJournalEntries();
-    finJournalEntriesRender();
-  } catch (err) { showToast(err.message); }
-}
-
-function finJournalEntriesRender() {
-  const tbody = document.getElementById('je-entries-tbody');
-  if (!tbody) return;
-  const rows = state.fin.journalEntries;
-  tbody.innerHTML = rows.length ? rows.map(e => `
-    <tr>
-      <td>${escapeHtml(e.entryNo)}</td>
-      <td>${escapeHtml(e.entryDate)}</td>
-      <td>${escapeHtml(e.memo || '-')}</td>
-      <td>${e.lines.length}</td>
-      <td>${finMoney(e.totalDebit)}</td>
-      <td><button class="ann-del" style="color:var(--red);" onclick="finDeleteJournalEntry(${e.id})">Delete</button></td>
-    </tr>`).join('') : '<tr><td colspan="6" style="padding:18px;color:var(--text-3);">No journal entries posted yet.</td></tr>';
-}
-
-async function finDeleteJournalEntry(id) {
-  if (!confirm('Delete this journal entry? This cannot be undone.')) return;
-  try {
-    await apiFetch(`/api/admin/acct/journal-entries/${id}`, { method: 'DELETE' });
-    await finLoadJournalEntries();
-    finJournalEntriesRender();
-    showToast('Journal entry deleted');
-  } catch (err) { showToast(err.message); }
-}
-
-// ── ACCOUNTING: LEDGER ──
-async function finLedgerInit() {
-  try {
-    await finLoadAccounts();
-    const select = document.getElementById('ledger-account');
-    const previous = select.value;
-    select.innerHTML = '<option value="">Select Account</option>' + state.fin.accounts.map(a => `<option value="${a.id}">${escapeHtml(a.code)} - ${escapeHtml(a.name)}</option>`).join('');
-    if (previous) select.value = previous;
-    finLedgerRender();
-  } catch (err) { showToast(err.message); }
-}
-
-async function finLedgerRender() {
-  const accountId = document.getElementById('ledger-account')?.value;
-  const tbody = document.getElementById('ledger-tbody');
-  const summary = document.getElementById('ledger-summary');
-  if (!accountId) {
-    tbody.innerHTML = '<tr><td colspan="6" style="padding:18px;color:var(--text-3);">Select an account to view its ledger.</td></tr>';
-    summary.style.display = 'none';
-    return;
-  }
-  try {
-    const data = await apiFetch(`/api/admin/acct/ledger?accountId=${accountId}`);
-    summary.style.display = '';
-    summary.innerHTML = `<strong>${escapeHtml(data.account.code)} - ${escapeHtml(data.account.name)}</strong> &nbsp;|&nbsp; Closing balance: <strong>${finMoney(data.closingBalance)}</strong> (${escapeHtml(data.account.normalBalance)} normal)`;
-    tbody.innerHTML = data.lines.length ? data.lines.map(l => `
-      <tr>
-        <td>${escapeHtml(l.entryDate)}</td>
-        <td>${escapeHtml(l.entryNo)}</td>
-        <td>${escapeHtml(l.description || l.entryMemo || '-')}</td>
-        <td>${l.debit ? finMoney(l.debit) : '-'}</td>
-        <td>${l.credit ? finMoney(l.credit) : '-'}</td>
-        <td>${finMoney(l.runningBalance)}</td>
-      </tr>`).join('') : '<tr><td colspan="6" style="padding:18px;color:var(--text-3);">No activity on this account yet.</td></tr>';
-  } catch (err) { showToast(err.message); }
-}
-
-// ── ACCOUNTING: TRIAL BALANCE ──
-async function finTrialBalanceInit() {
-  try {
-    const data = await apiFetch('/api/admin/acct/trial-balance');
-    const tbody = document.getElementById('tb-tbody');
-    tbody.innerHTML = data.accounts.map(a => `
-      <tr>
-        <td>${escapeHtml(a.code)}</td>
-        <td>${escapeHtml(a.name)}</td>
-        <td style="text-transform:capitalize;">${escapeHtml(a.type)}</td>
-        <td>${a.totalDebit ? finMoney(a.totalDebit) : '-'}</td>
-        <td>${a.totalCredit ? finMoney(a.totalCredit) : '-'}</td>
-      </tr>`).join('');
-    document.getElementById('tb-total-debit').textContent = finMoney(data.totalDebit);
-    document.getElementById('tb-total-credit').textContent = finMoney(data.totalCredit);
-    const flag = document.getElementById('tb-balance-flag');
-    flag.textContent = data.balanced ? 'Balanced' : 'Not Balanced';
-    flag.style.color = data.balanced ? 'var(--green,#16a34a)' : 'var(--red)';
-  } catch (err) { showToast(err.message); }
-}
-
-// ── ACCOUNTING: CONTACTS, BILLS & INVOICES ──
-async function finLoadContacts() {
-  const data = await apiFetch('/api/admin/acct/contacts');
-  state.fin.contacts = data.contacts;
-}
-async function finLoadBills() {
-  const data = await apiFetch('/api/admin/acct/bills');
-  state.fin.bills = data.bills;
-}
-
-async function finContactsBillsInit() {
-  try {
-    await Promise.all([finLoadContacts(), finLoadBills()]);
-    finContactsRender();
-    finBillsRender();
-  } catch (err) { showToast(err.message); }
-}
-
-function finContactsRender() {
-  const tbody = document.getElementById('con-tbody');
-  if (!tbody) return;
-  tbody.innerHTML = state.fin.contacts.length ? state.fin.contacts.map((c, i) => `
-    <tr>
-      <td>${i + 1}</td>
-      <td><strong>${escapeHtml(c.name)}</strong></td>
-      <td style="text-transform:capitalize;">${escapeHtml(c.type)}</td>
-      <td>${escapeHtml(c.email || '-')}</td>
-      <td>${escapeHtml(c.phone || '-')}</td>
-      <td>
-        <button class="post-btn" style="padding:6px 10px;" onclick="finOpenContactModal(${c.id})">Edit</button>
-        <button class="ann-del" style="color:var(--red);margin-left:6px;" onclick="finDeleteContact(${c.id})">Delete</button>
-      </td>
-    </tr>`).join('') : '<tr><td colspan="6" style="padding:18px;color:var(--text-3);">No contacts yet.</td></tr>';
-}
-
-function finOpenContactModal(id) {
-  const contact = id ? state.fin.contacts.find(c => c.id === id) : null;
-  openFinModal({
-    title: contact ? 'Edit Contact' : 'Add Contact',
-    fields: [
-      { key: 'name', label: 'Name', full: true },
-      { key: 'type', label: 'Type', type: 'select', options: [{ value: 'vendor', label: 'Vendor' }, { value: 'customer', label: 'Customer' }] },
-      { key: 'email', label: 'Email' },
-      { key: 'phone', label: 'Phone' },
-      { key: 'address', label: 'Address', full: true, type: 'textarea' },
-    ],
-    values: contact || { type: 'vendor' },
-    onSubmit: async (values) => {
-      const url = contact ? `/api/admin/acct/contacts/${contact.id}` : '/api/admin/acct/contacts';
-      await apiFetch(url, { method: contact ? 'PUT' : 'POST', body: JSON.stringify(values) });
-      await finLoadContacts();
-      finContactsRender();
-      showToast(`Contact ${contact ? 'updated' : 'added'}`);
-    },
-  });
-}
-
-async function finDeleteContact(id) {
-  if (!confirm('Delete this contact?')) return;
-  try {
-    await apiFetch(`/api/admin/acct/contacts/${id}`, { method: 'DELETE' });
-    await finLoadContacts();
-    finContactsRender();
-    showToast('Contact deleted');
-  } catch (err) { showToast(err.message); }
-}
-
-function finBillsRender() {
-  const tbody = document.getElementById('bill-tbody');
-  if (!tbody) return;
-  const statusFilter = document.getElementById('bill-status-filter')?.value || '';
-  const rows = state.fin.bills.filter(b => !statusFilter || b.status === statusFilter);
-  const statusColor = { unpaid: 'var(--text-2)', paid: 'var(--green,#16a34a)', overdue: 'var(--red)' };
-  tbody.innerHTML = rows.length ? rows.map(b => `
-    <tr>
-      <td>${escapeHtml(b.docNo || '-')}</td>
-      <td style="text-transform:capitalize;">${escapeHtml(b.docType)}</td>
-      <td>${escapeHtml(b.contactName || '-')}</td>
-      <td>${escapeHtml(b.issueDate)}</td>
-      <td>${escapeHtml(b.dueDate || '-')}</td>
-      <td>${finMoney(b.amount)}</td>
-      <td style="color:${statusColor[b.status] || 'var(--text-2)'};font-weight:700;text-transform:capitalize;">${escapeHtml(b.status)}</td>
-      <td>
-        ${b.status !== 'paid' ? `<button class="post-btn" style="padding:6px 10px;" onclick="finMarkBillPaid(${b.id})">Mark Paid</button>` : ''}
-        <button class="ann-del" style="color:var(--red);margin-left:6px;" onclick="finDeleteBill(${b.id})">Delete</button>
-      </td>
-    </tr>`).join('') : '<tr><td colspan="8" style="padding:18px;color:var(--text-3);">No bills or invoices yet.</td></tr>';
-}
-
-function finOpenBillModal() {
-  openFinModal({
-    title: 'Add Bill / Invoice',
-    fields: [
-      { key: 'docType', label: 'Type', type: 'select', options: [{ value: 'bill', label: 'Bill (we owe)' }, { value: 'invoice', label: 'Invoice (owed to us)' }] },
-      { key: 'contactId', label: 'Contact', type: 'select', placeholder: 'No contact', options: state.fin.contacts.map(c => ({ value: c.id, label: c.name })) },
-      { key: 'docNo', label: 'Document #' },
-      { key: 'amount', label: 'Amount', type: 'number', step: '0.01', min: 0 },
-      { key: 'issueDate', label: 'Issue Date', type: 'date' },
-      { key: 'dueDate', label: 'Due Date', type: 'date' },
-      { key: 'status', label: 'Status', type: 'select', options: [{ value: 'unpaid', label: 'Unpaid' }, { value: 'paid', label: 'Paid' }, { value: 'overdue', label: 'Overdue' }] },
-      { key: 'notes', label: 'Notes', full: true, type: 'textarea' },
-    ],
-    values: { docType: 'bill', issueDate: new Date().toISOString().slice(0, 10), status: 'unpaid' },
-    onSubmit: async (values) => {
-      await apiFetch('/api/admin/acct/bills', { method: 'POST', body: JSON.stringify(values) });
-      await finLoadBills();
-      finBillsRender();
-      showToast('Bill / invoice added');
-    },
-  });
-}
-
-async function finMarkBillPaid(id) {
-  const bill = state.fin.bills.find(b => b.id === id);
-  if (!bill) return;
-  try {
-    await apiFetch(`/api/admin/acct/bills/${id}`, { method: 'PUT', body: JSON.stringify({ ...bill, status: 'paid' }) });
-    await finLoadBills();
-    finBillsRender();
-    showToast('Marked as paid');
-  } catch (err) { showToast(err.message); }
-}
-
-async function finDeleteBill(id) {
-  if (!confirm('Delete this bill / invoice?')) return;
-  try {
-    await apiFetch(`/api/admin/acct/bills/${id}`, { method: 'DELETE' });
-    await finLoadBills();
-    finBillsRender();
-    showToast('Deleted');
-  } catch (err) { showToast(err.message); }
-}
-
-// ── ACCOUNTING: BUDGETS ──
-async function finLoadBudgets() {
-  const data = await apiFetch('/api/admin/acct/budgets');
-  state.fin.budgets = data.budgets;
-}
-
-async function finBudgetsInit() {
-  try {
-    await Promise.all([finLoadAccounts(), finLoadBudgets()]);
-    finBudgetsRender();
-  } catch (err) { showToast(err.message); }
-}
-
-function finBudgetsRender() {
-  const tbody = document.getElementById('bud-tbody');
-  if (!tbody) return;
-  tbody.innerHTML = state.fin.budgets.length ? state.fin.budgets.map(b => `
-    <tr>
-      <td>${escapeHtml(b.periodLabel)}</td>
-      <td>${escapeHtml(b.accountCode)} - ${escapeHtml(b.accountName)}</td>
-      <td>${finMoney(b.amount)}</td>
-      <td>${finMoney(b.actual)}</td>
-      <td style="color:${b.variance >= 0 ? 'var(--green,#16a34a)' : 'var(--red)'};font-weight:700;">${finMoney(b.variance)}</td>
-      <td><button class="ann-del" style="color:var(--red);" onclick="finDeleteBudget(${b.id})">Delete</button></td>
-    </tr>`).join('') : '<tr><td colspan="6" style="padding:18px;color:var(--text-3);">No budgets yet.</td></tr>';
-}
-
-function finOpenBudgetModal() {
-  openFinModal({
-    title: 'Add Budget',
-    fields: [
-      { key: 'accountId', label: 'Account', type: 'select', options: state.fin.accounts.map(a => ({ value: a.id, label: `${a.code} - ${a.name}` })) },
-      { key: 'periodLabel', label: 'Period', placeholder: 'e.g. 2025/2026 Term 2' },
-      { key: 'amount', label: 'Budgeted Amount', type: 'number', step: '0.01', min: 0 },
-      { key: 'notes', label: 'Notes', full: true, type: 'textarea' },
-    ],
-    values: {},
-    onSubmit: async (values) => {
-      await apiFetch('/api/admin/acct/budgets', { method: 'POST', body: JSON.stringify(values) });
-      await finLoadBudgets();
-      finBudgetsRender();
-      showToast('Budget added');
-    },
-  });
-}
-
-async function finDeleteBudget(id) {
-  if (!confirm('Delete this budget?')) return;
-  try {
-    await apiFetch(`/api/admin/acct/budgets/${id}`, { method: 'DELETE' });
-    await finLoadBudgets();
-    finBudgetsRender();
-    showToast('Budget deleted');
-  } catch (err) { showToast(err.message); }
-}
-
-// ── ACCOUNTING: BANK RECONCILIATION ──
-async function finLoadBankTxns() {
-  const data = await apiFetch('/api/admin/acct/bank-transactions');
-  state.fin.bankTxns = data.transactions;
-}
-
-async function finBankRecInit() {
-  try { await finLoadBankTxns(); finBankRecRender(); } catch (err) { showToast(err.message); }
-}
-
-function finBankRecRender() {
-  const tbody = document.getElementById('bank-tbody');
-  if (!tbody) return;
-  const rows = state.fin.bankTxns;
-  tbody.innerHTML = rows.length ? rows.map(t => `
-    <tr>
-      <td>${escapeHtml(t.txnDate)}</td>
-      <td>${escapeHtml(t.description || '-')}</td>
-      <td style="text-transform:capitalize;">${escapeHtml(t.txnType)}</td>
-      <td>${finMoney(t.amount)}</td>
-      <td><label style="display:flex;align-items:center;gap:6px;"><input type="checkbox" ${t.reconciled ? 'checked' : ''} onchange="finToggleReconciled(${t.id}, this.checked)"> ${t.reconciled ? 'Reconciled' : 'Pending'}</label></td>
-      <td><button class="ann-del" style="color:var(--red);" onclick="finDeleteBankTxn(${t.id})">Delete</button></td>
-    </tr>`).join('') : '<tr><td colspan="6" style="padding:18px;color:var(--text-3);">No bank transactions yet.</td></tr>';
-  const reconciledCount = rows.filter(t => t.reconciled).length;
-  document.getElementById('bank-summary').textContent = `${reconciledCount} of ${rows.length} transactions reconciled`;
-}
-
-function finOpenBankTxnModal() {
-  openFinModal({
-    title: 'Add Bank Transaction',
-    fields: [
-      { key: 'txnDate', label: 'Date', type: 'date' },
-      { key: 'txnType', label: 'Type', type: 'select', options: [{ value: 'debit', label: 'Debit (money in)' }, { value: 'credit', label: 'Credit (money out)' }] },
-      { key: 'amount', label: 'Amount', type: 'number', step: '0.01', min: 0 },
-      { key: 'description', label: 'Description', full: true },
-    ],
-    values: { txnDate: new Date().toISOString().slice(0, 10) },
-    onSubmit: async (values) => {
-      await apiFetch('/api/admin/acct/bank-transactions', { method: 'POST', body: JSON.stringify(values) });
-      await finLoadBankTxns();
-      finBankRecRender();
-      showToast('Transaction added');
-    },
-  });
-}
-
-async function finToggleReconciled(id, reconciled) {
-  try {
-    await apiFetch(`/api/admin/acct/bank-transactions/${id}`, { method: 'PUT', body: JSON.stringify({ reconciled }) });
-    await finLoadBankTxns();
-    finBankRecRender();
-  } catch (err) { showToast(err.message); }
-}
-
-async function finDeleteBankTxn(id) {
-  if (!confirm('Delete this transaction?')) return;
-  try {
-    await apiFetch(`/api/admin/acct/bank-transactions/${id}`, { method: 'DELETE' });
-    await finLoadBankTxns();
-    finBankRecRender();
-    showToast('Transaction deleted');
-  } catch (err) { showToast(err.message); }
-}
-
-// ── ACCOUNTING: TAX & COMPLIANCE ──
-async function finLoadTaxRecords() {
-  const data = await apiFetch('/api/admin/acct/tax-records');
-  state.fin.taxRecords = data.records;
-}
-
-async function finTaxInit() {
-  try { await finLoadTaxRecords(); finTaxRender(); } catch (err) { showToast(err.message); }
-}
-
-function finTaxRender() {
-  const tbody = document.getElementById('tax-tbody');
-  if (!tbody) return;
-  const statusColor = { pending: 'var(--text-2)', filed: '#2563eb', paid: 'var(--green,#16a34a)', overdue: 'var(--red)' };
-  tbody.innerHTML = state.fin.taxRecords.length ? state.fin.taxRecords.map(t => `
-    <tr>
-      <td>${escapeHtml(t.periodLabel)}</td>
-      <td>${escapeHtml(t.taxType)}</td>
-      <td>${finMoney(t.amountDue)}</td>
-      <td>${finMoney(t.amountPaid)}</td>
-      <td style="color:${statusColor[t.status] || 'var(--text-2)'};font-weight:700;text-transform:capitalize;">${escapeHtml(t.status)}</td>
-      <td>${escapeHtml(t.dueDate || '-')}</td>
-      <td><button class="ann-del" style="color:var(--red);" onclick="finDeleteTaxRecord(${t.id})">Delete</button></td>
-    </tr>`).join('') : '<tr><td colspan="7" style="padding:18px;color:var(--text-3);">No tax records yet.</td></tr>';
-}
-
-function finOpenTaxModal() {
-  openFinModal({
-    title: 'Add Tax Record',
-    fields: [
-      { key: 'periodLabel', label: 'Period', placeholder: 'e.g. 2026 Q1' },
-      { key: 'taxType', label: 'Tax Type', placeholder: 'e.g. PAYE, VAT' },
-      { key: 'amountDue', label: 'Amount Due', type: 'number', step: '0.01', min: 0 },
-      { key: 'amountPaid', label: 'Amount Paid', type: 'number', step: '0.01', min: 0 },
-      { key: 'status', label: 'Status', type: 'select', options: [{ value: 'pending', label: 'Pending' }, { value: 'filed', label: 'Filed' }, { value: 'paid', label: 'Paid' }, { value: 'overdue', label: 'Overdue' }] },
-      { key: 'dueDate', label: 'Due Date', type: 'date' },
-      { key: 'notes', label: 'Notes', full: true, type: 'textarea' },
-    ],
-    values: { status: 'pending' },
-    onSubmit: async (values) => {
-      await apiFetch('/api/admin/acct/tax-records', { method: 'POST', body: JSON.stringify(values) });
-      await finLoadTaxRecords();
-      finTaxRender();
-      showToast('Tax record added');
-    },
-  });
-}
-
-async function finDeleteTaxRecord(id) {
-  if (!confirm('Delete this tax record?')) return;
-  try {
-    await apiFetch(`/api/admin/acct/tax-records/${id}`, { method: 'DELETE' });
-    await finLoadTaxRecords();
-    finTaxRender();
-    showToast('Tax record deleted');
-  } catch (err) { showToast(err.message); }
-}
-
-// ── ACCOUNTING: FINANCIAL REPORTS ──
-async function finReportsInit() {
-  try {
-    const data = await apiFetch('/api/admin/acct/financial-reports');
-    document.getElementById('fr-empty-card').style.display = data.hasData ? 'none' : '';
-    document.getElementById('fr-content').style.display = data.hasData ? '' : 'none';
-    if (!data.hasData) return;
-    document.getElementById('fr-income').textContent = finMoney(data.totalIncome);
-    document.getElementById('fr-expense').textContent = finMoney(data.totalExpense);
-    document.getElementById('fr-net').textContent = finMoney(data.netIncome);
-    document.getElementById('fr-net').style.color = data.netIncome >= 0 ? 'var(--green,#16a34a)' : 'var(--red)';
-    document.getElementById('fr-assets').textContent = finMoney(data.totalAssets);
-    document.getElementById('fr-liabilities').textContent = finMoney(data.totalLiabilities);
-    document.getElementById('fr-equity').textContent = finMoney(data.totalEquity);
-  } catch (err) { showToast(err.message); }
+    const data = await apiFetch('/api/admin/signatures', { method: 'POST', body: JSON.stringify({ role: 'head', headName }) });
+    state.setup = data.setup;
+    showToast('Name saved');
+  } catch (err) { showToast(err.message); } finally { btn.disabled = false; }
 }
