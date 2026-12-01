@@ -2353,8 +2353,9 @@ function cbtqPickedBank(prefix) {
 const cbtqBankText = b => [b.sessionLabel, b.termLabel, b.examType].filter(Boolean).join(' · ');
 const cbtqBankComplete = b => !!(b.sessionLabel && b.termLabel && b.examType);
 function cbtqBankPickerChanged(prefix) {
-  cbtqFillTermPicker(prefix, document.getElementById(`${prefix}-term`).value, prefix === 'cbtq-f');
+  cbtqFillTermPicker(prefix, document.getElementById(`${prefix}-term`).value, prefix === 'cbtq-f' || prefix === 'cbtq-pf');
   if (prefix === 'cbtq-f') cbtqLoadQuestions();
+  if (prefix === 'cbtq-pf') cbtqPullLoad();
 }
 // New questions go into the bank the list shows; where it shows "All", this term's mid-term
 function cbtqDefaultBank() {
@@ -2454,7 +2455,7 @@ function cbtqRenderList() {
     const actions = `<button class="post-btn" style="padding:4px 10px;font-size:11px;" onclick="cbtqOpenModal(${q.id})">Edit</button>
          <button class="del-btn" style="padding:4px 10px;font-size:11px;" onclick="cbtqDeleteQuestion(${q.id})">Delete</button>${credit}`;
     return `<div class="cbtq-item">
-      <div class="cbtq-item-head"><input type="checkbox" class="cbtq-pick" value="${q.id}" title="Tick to copy into another bank" style="margin-top:3px;"><span class="cbtq-num">${i + 1}</span><span class="cbtq-q">${escapeHtml(q.questionText)}</span><span class="cbtq-marks">${q.marks} mark${Number(q.marks) === 1 ? '' : 's'}</span></div>
+      <div class="cbtq-item-head"><span class="cbtq-num">${i + 1}</span><span class="cbtq-q">${escapeHtml(q.questionText)}</span><span class="cbtq-marks">${q.marks} mark${Number(q.marks) === 1 ? '' : 's'}</span></div>
       <div class="cbtq-hint" style="margin:0 0 6px;">${escapeHtml(cbtqBankText(q))}${q.archived ? ' · Archived' : ''}</div>
       <div class="cbtq-opts">${(q.options || []).map((o, j) =>
         `<span class="cbtq-opt ${o.correct ? 'correct' : ''}">${String.fromCharCode(65 + j)}. ${escapeHtml(o.text)}${o.correct ? ' ✓' : ''}</span>`).join('')}</div>
@@ -2611,27 +2612,65 @@ async function cbtqDeleteQuestion(id) {
   }
 }
 
-// ── Copy ticked questions into another bank (the originals stay) ──
-let _cbtqCopyIds = [];
-function cbtqOpenCopy() {
-  _cbtqCopyIds = [...document.querySelectorAll('.cbtq-pick:checked')].map(cb => Number(cb.value));
-  if (!_cbtqCopyIds.length) return showToast('Tick the questions you want to copy first');
-  const n = _cbtqCopyIds.length;
-  document.getElementById('cbtq-c-note').textContent =
-    `Copy ${n} question${n === 1 ? '' : 's'} into another bank of ${cbtqContextLabel()}. The originals stay where they are. Questions already in that bank are skipped.`;
-  cbtqFillBankPickers('cbtq-c', { sessionLabel: _cbtqBanks?.current?.sessionLabel, termLabel: _cbtqBanks?.current?.termLabel, examType: 'Final Exam' });
-  document.getElementById('cbtq-copy').style.display = 'flex';
+// ── Pull Questions: the same window as the admin Question Bank page. Pick a class and
+// subject (only the teacher's own), the bank to pull from, tick questions, the bank to
+// put them into. They are copied; the originals stay, and any already there are skipped.
+function cbtqOpenPull() {
+  const sel = document.getElementById('cbtqp-context');
+  // "Year 6 — Mathematics": the class shows even when the list is closed
+  sel.innerHTML = '<option value="">Select class and subject</option>' +
+    _cbtqContext.map((c, i) => `<option value="${i}">${escapeHtml(`${c.classLabel} — ${c.subjectName}`)}</option>`).join('');
+  sel.value = document.getElementById('cbtq-context').value;
+  cbtqFillBankPickers('cbtq-pf', { sessionLabel: _cbtqBanks?.current?.sessionLabel || '', termLabel: _cbtqBanks?.current?.termLabel || '', examType: 'Mid-Term Exam' }, true);
+  // into: the bank the list shows, otherwise this term's final exam
+  const f = cbtqPickedBank('cbtq-f');
+  cbtqFillBankPickers('cbtq-pt', {
+    sessionLabel: f.sessionLabel || _cbtqBanks?.current?.sessionLabel,
+    termLabel: f.termLabel || _cbtqBanks?.current?.termLabel,
+    examType: f.examType || 'Final Exam',
+  });
+  document.getElementById('cbtq-pull').style.display = 'flex';
+  cbtqPullLoad();
 }
-function cbtqCloseCopy() { document.getElementById('cbtq-copy').style.display = 'none'; }
-async function cbtqSubmitCopy() {
-  const bank = cbtqPickedBank('cbtq-c');
-  if (!cbtqBankComplete(bank)) return showToast('Choose the session, term and exam');
-  const btn = document.getElementById('cbtq-c-save');
+function cbtqClosePull() { document.getElementById('cbtq-pull').style.display = 'none'; }
+async function cbtqPullLoad() {
+  const list = document.getElementById('cbtqp-list');
+  document.getElementById('cbtqp-all').checked = false;
+  const ctx = _cbtqContext[Number(document.getElementById('cbtqp-context').value)];
+  if (!ctx) {
+    list.innerHTML = '<div class="cbtq-hint" style="padding:16px;text-align:center;">Pick a class and subject at the top to see their questions.</div>';
+    return;
+  }
+  list.innerHTML = '<div class="cbtq-hint" style="padding:16px;text-align:center;">Loading…</div>';
+  try {
+    const params = new URLSearchParams({ classCode: ctx.classCode, subjectId: ctx.subjectId, ...cbtqPickedBank('cbtq-pf') });
+    const data = await apiFetch(`/api/teacher/cbt/questions?${params}`);
+    const questions = (data.questions || []).filter(q => !q.archived).reverse();
+    list.innerHTML = questions.length ? questions.map(q => `
+      <label style="display:flex;gap:10px;align-items:flex-start;padding:9px 12px;border-bottom:1px solid var(--border);cursor:pointer;font-size:13px;">
+        <input type="checkbox" class="cbtqp-check" value="${q.id}" style="margin-top:3px;">
+        <span style="flex:1;">${escapeHtml(q.questionText)}
+          <span style="display:block;font-size:11px;color:var(--text-3);">${escapeHtml(cbtqBankText(q))} · ${q.marks} mark${Number(q.marks) === 1 ? '' : 's'}</span></span>
+      </label>`).join('')
+      : '<div class="cbtq-hint" style="padding:16px;text-align:center;">No questions in this bank. Choose another session, term or exam above.</div>';
+  } catch (err) {
+    list.innerHTML = `<div style="padding:16px;text-align:center;color:var(--red);font-size:12px;">${escapeHtml(err.message)}</div>`;
+  }
+}
+function cbtqPullToggleAll(box) {
+  document.querySelectorAll('.cbtqp-check').forEach(cb => { cb.checked = box.checked; });
+}
+async function cbtqSubmitPull() {
+  const ids = [...document.querySelectorAll('.cbtqp-check:checked')].map(cb => Number(cb.value));
+  if (!ids.length) return showToast('Tick at least one question to pull');
+  const bank = cbtqPickedBank('cbtq-pt');
+  if (!cbtqBankComplete(bank)) return showToast('Choose where to put them (session, term and exam)');
+  const btn = document.getElementById('cbtqp-save');
   btn.disabled = true;
   try {
-    const data = await apiFetch('/api/teacher/cbt/questions/copy', { method: 'POST', body: JSON.stringify({ ids: _cbtqCopyIds, ...bank }) });
-    showToast(`${data.copied} question${data.copied === 1 ? '' : 's'} copied to ${cbtqBankText(bank)}` + (data.skipped ? ` (${data.skipped} already there)` : ''));
-    cbtqCloseCopy();
+    const data = await apiFetch('/api/teacher/cbt/questions/copy', { method: 'POST', body: JSON.stringify({ ids, ...bank }) });
+    showToast(`${data.copied} question${data.copied === 1 ? '' : 's'} pulled into ${cbtqBankText(bank)}` + (data.skipped ? ` (${data.skipped} already there)` : ''));
+    cbtqClosePull();
     cbtqLoadQuestions();
   } catch (err) {
     showToast(err.message);
