@@ -19,6 +19,19 @@ primary_region = "iad"
   auto_start_machines = true
   min_machines_running = 1
 
+  # every 30 s Fly asks the portal "are you answering?" (shows up as the machine's health)
+  [[http_service.checks]]
+    grace_period = "20s"
+    interval = "30s"
+    timeout = "5s"
+    method = "GET"
+    path = "/api/health"
+
+# if the server stops (for example the watchdog ends a stuck one), Fly starts it again
+[[restart]]
+  policy = "always"
+  retries = 10
+
 [[vm]]
   size = "shared-cpu-1x"
   memory = "256mb"

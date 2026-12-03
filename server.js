@@ -16,6 +16,7 @@ const { createCbtTrial } = require('./cbt-trial');
 const createExamSync = require('./exam-sync');
 const createFinance = require('./finance-core');
 const financeAccess = require('./finance-access');
+const { startWatchdog } = require('./watchdog');
 
 const ROOT = __dirname;
 
@@ -9344,8 +9345,18 @@ function serveStatic(req, res, url) {
   });
 }
 
+// Online only: notes slow pages in the log and restarts a server that gets stuck
+// (watchdog.js). Never on the exam computer, where a restart mid-exam would hurt.
+const watchdog = EXAM_MODE ? null : startWatchdog();
+
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  // Fly checks this every 30 s: a quick "yes, I'm answering"
+  if (url.pathname === '/api/health') {
+    res.writeHead(200, { 'Content-Type': 'text/plain', 'Cache-Control': 'no-store' });
+    return res.end('ok');
+  }
+  watchdog?.track(req, res, url);
   try {
     security.applyHeaders(req, res, url);
     if (url.pathname.startsWith('/api/')) {
